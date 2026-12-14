@@ -4,21 +4,14 @@ import android.content.Context
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 
 class LocalCsvStore(context: Context) {
 
     private val rootDir: File = File(context.filesDir, "0db").apply { mkdirs() }
-    private val metaFile: File = File(rootDir, "0db.meta.json")
     private val verifiedFile: File = File(rootDir, "verified_complete.json")
-
-    fun saveMetaJson(rawMetaJson: String) {
-        metaFile.writeText(rawMetaJson)
-    }
-
-    fun loadMeta(): DbMeta? {
-        if (!metaFile.exists()) return null
-        return runCatching { parseMeta(JSONObject(metaFile.readText())) }.getOrNull()
-    }
 
     fun isFileVerifiedComplete(filename: String): Boolean {
         val file = File(rootDir, filename)
@@ -83,13 +76,9 @@ class LocalCsvStore(context: Context) {
                 val parts = line.split(',')
                 if (parts.size < 2) return "Malformed CSV row: $line"
 
-                val tParts = parts[0].split(':')
-                if (tParts.size != 3) return "Corrupted timestamp: ${parts[0]}"
-                val hh = tParts[0].toIntOrNull() ?: return "Corrupted hour: ${parts[0]}"
-                val mm = tParts[1].toIntOrNull() ?: return "Corrupted minute: ${parts[0]}"
-                val ss = tParts[2].toIntOrNull() ?: return "Corrupted second: ${parts[0]}"
-                if (hh !in 0..23 || mm !in 0..59 || ss !in 0..59) {
-                    return "Out-of-range timestamp: ${parts[0]}"
+                val tsMs = parts[0].toLongOrNull()
+                if (tsMs == null || tsMs < 0L) {
+                    return "Corrupted timestamp: ${parts[0]}"
                 }
 
                 for (i in 1 until parts.size) {
@@ -122,54 +111,51 @@ class LocalCsvStore(context: Context) {
     }
 
     /**
-     * Resolves the 0db file prefix (e.g. "0db.a1.f1.") for a given (appId, namespace)
-     * using the synced 0db.meta.json mapping.
+     * Lists all synced 0db CSV files on disk for `(appId, namespace)`, sorted oldest-first.
      */
-    fun resolvePrefix(appId: String, namespace: String): String? {
-        val meta = loadMeta() ?: return null
-        val app = meta.apps[appId] ?: return null
-        val nsShort = app.namespaces[namespace] ?: return null
-        return "0db.${app.id}.$nsShort."
+    fun getCsvFiles(appId: String, namespace: String): List<File> {
+        return (rootDir.listFiles() ?: emptyArray())
+            .asSequence()
+            .filter { file ->
+                if (!file.isFile) return@filter false
+                val match = FILE_REGEX.matchEntire(file.name) ?: return@filter false
+                match.groupValues[2] == appId && match.groupValues[3] == namespace
+            }
+            .sortedBy { it.name }
+            .toList()
     }
 
-    fun getCsvFile(appId: String, namespace: String, dateYyyyMmDd: String): File? {
-        val prefix = resolvePrefix(appId, namespace) ?: return null
-        val file = File(rootDir, "$prefix$dateYyyyMmDd.csv")
-        return if (file.exists()) file else null
-    }
-
-    /**
-     * Builds a human-readable export filename using the unmapped appId and namespace
-     * from 0db.meta.json (e.g. "bio_hrm_20261212.csv" instead of "0db.a1.f1.20261212.csv").
-     */
     fun getExportFilename(appId: String, namespace: String, dateYyyyMmDd: String): String {
-        val meta = loadMeta()
-        val resolvedApp = if (meta?.apps?.containsKey(appId) == true) appId else "0db"
-        val resolvedNs = if (meta?.apps?.get(appId)?.namespaces?.containsKey(namespace) == true) {
-            namespace
-        } else {
-            namespace
-        }
-        return "${resolvedApp}_${resolvedNs}_$dateYyyyMmDd.csv"
+        return "${appId}_${namespace}_$dateYyyyMmDd.csv"
     }
 
     /**
-     * Lists all distinct YYYYMMDD dates available on disk for the given appId (e.g. "bio"),
+     * Lists all distinct UTC YYYYMMDD dates available on disk for the given appId (e.g. "bio"),
      * sorted newest first.
      */
     fun getAvailableDates(appId: String = "bio"): List<String> {
-        val meta = loadMeta() ?: return emptyList()
-        val app = meta.apps[appId] ?: return emptyList()
-        val appPrefix = "0db.${app.id}."
-        val dateRegex = Regex("""^0db\.[^.]+\.[^.]+\.(\d{8})\.csv$""")
+        val dates = HashSet<String>()
+        val files = (rootDir.listFiles() ?: emptyArray()).filter { file ->
+            if (!file.isFile) return@filter false
+            val match = FILE_REGEX.matchEntire(file.name) ?: return@filter false
+            match.groupValues[2] == appId
+        }
 
-        return (rootDir.listFiles() ?: emptyArray())
-            .asSequence()
-            .filter { it.isFile && it.name.startsWith(appPrefix) }
-            .mapNotNull { file -> dateRegex.matchEntire(file.name)?.groupValues?.get(1) }
-            .distinct()
-            .sortedDescending()
-            .toList()
+        for (file in files) {
+            file.bufferedReader().useLines { lines ->
+                lines.forEach { raw ->
+                    val commaIdx = raw.indexOf(',')
+                    if (commaIdx > 0) {
+                        val tsMs = raw.substring(0, commaIdx).trim().toLongOrNull()
+                        if (tsMs != null && tsMs >= 0L) {
+                            dates.add(utcDateOf(tsMs))
+                        }
+                    }
+                }
+            }
+        }
+
+        return dates.sortedDescending()
     }
 
     fun getTotalStoredBytes(): Long {
@@ -179,41 +165,19 @@ class LocalCsvStore(context: Context) {
     }
 
     companion object {
-        fun parseMeta(obj: JSONObject): DbMeta {
-            val nextAppNum = obj.optInt("nextAppNum", 1)
-            val appsObj = obj.optJSONObject("apps") ?: JSONObject()
-            val apps = mutableMapOf<String, AppMeta>()
-            val appKeys = appsObj.keys()
-            while (appKeys.hasNext()) {
-                val appId = appKeys.next()
-                val appJson = appsObj.optJSONObject(appId) ?: continue
-                val shortId = appJson.optString("id", "")
-                val nsObj = appJson.optJSONObject("namespaces") ?: JSONObject()
-                val namespaces = mutableMapOf<String, String>()
-                val nsKeys = nsObj.keys()
-                while (nsKeys.hasNext()) {
-                    val nsName = nsKeys.next()
-                    namespaces[nsName] = nsObj.optString(nsName, "")
-                }
-                if (shortId.isNotEmpty()) {
-                    apps[appId] = AppMeta(id = shortId, namespaces = namespaces)
-                }
-            }
-            val completedObj = obj.optJSONObject("completed")
-            val completed = mutableMapOf<String, Boolean>()
-            if (completedObj != null) {
-                val cKeys = completedObj.keys()
-                while (cKeys.hasNext()) {
-                    val fn = cKeys.next()
-                    val value = completedObj.opt(fn)
-                    completed[fn] = when (value) {
-                        is Boolean -> value
-                        is JSONObject -> value.optBoolean("complete", false)
-                        else -> false
-                    }
-                }
-            }
-            return DbMeta(nextAppNum = nextAppNum, apps = apps, completed = completed)
+        private val FILE_REGEX = Regex("""^0db\.([0-9a-z]{8})\.([^.]+)\.([^.]+)\.csv$""")
+        private val UTC_TZ = TimeZone.getTimeZone("UTC")
+
+        fun utcDateOf(timestampMs: Long): String {
+            val cal = Calendar.getInstance(UTC_TZ)
+            cal.timeInMillis = timestampMs
+            return String.format(
+                Locale.US,
+                "%04d%02d%02d",
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH) + 1,
+                cal.get(Calendar.DAY_OF_MONTH),
+            )
         }
     }
 }

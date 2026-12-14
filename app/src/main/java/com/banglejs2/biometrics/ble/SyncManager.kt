@@ -16,6 +16,10 @@ class SyncManager(
     private val store: LocalCsvStore,
 ) {
 
+    companion object {
+        private val BIO_FILE_REGEX = Regex("""^0db\.[0-9a-z]{8}\.bio\.(hrm|accel)\.csv$""")
+    }
+
     suspend fun sync(
         deviceAddress: String,
         onProgress: (SyncProgress) -> Unit,
@@ -28,9 +32,8 @@ class SyncManager(
             onProgress(SyncProgress(isSyncing = true, statusText = "Fetching 0db manifest..."))
             client.sendCommand("DB.syncManifest()")
             val manifest = awaitManifest(client)
-            store.saveMetaJson(manifest.rawMetaJson)
 
-            if (manifest.parsed.files.isEmpty()) {
+            if (manifest.files.isEmpty()) {
                 val done = SyncProgress(
                     isSyncing = false,
                     statusText = "No 0db CSV files found on watch",
@@ -40,46 +43,50 @@ class SyncManager(
                 return done
             }
 
-            // Resolve which remote files belong to bio (hrm and accel) via 0db metadata
-            val targetPrefixes = listOfNotNull(
-                store.resolvePrefix("bio", "hrm"),
-                store.resolvePrefix("bio", "accel"),
-            )
-            if (targetPrefixes.isEmpty()) {
-                val done = SyncProgress(
-                    isSyncing = false,
-                    statusText = "No 'bio' metadata in 0db (${manifest.parsed.files.size} files on watch)",
-                    lastSyncedAtMs = System.currentTimeMillis(),
-                )
-                onProgress(done)
-                return done
-            }
-
-            val filesToSync = manifest.parsed.files.filter { remote ->
-                targetPrefixes.any { prefix -> remote.name.startsWith(prefix) }
+            val filesToSync = manifest.files.filter { remote ->
+                BIO_FILE_REGEX.matches(remote.name)
             }
             if (filesToSync.isEmpty()) {
                 val done = SyncProgress(
                     isSyncing = false,
-                    statusText = "No 'bio' CSV files (${manifest.parsed.files.size} other 0db files)",
+                    statusText = "No 'bio' CSV files (${manifest.files.size} other 0db files)",
                     lastSyncedAtMs = System.currentTimeMillis(),
                 )
                 onProgress(done)
                 return done
             }
 
-            // Download whole files for:
-            // - current/incomplete files (always refresh)
-            // - completed past-day files not yet verified & stored locally
+            // Track the latest confirmed file per namespace so we can blanket-delete <= that sequence
+            val lastConfirmedByNs = mutableMapOf<String, String>()
+            for (remote in filesToSync) {
+                if (remote.complete && store.isFileVerifiedComplete(remote.name)) {
+                    val ns = namespaceOf(remote.name) ?: continue
+                    val prev = lastConfirmedByNs[ns]
+                    if (prev == null || remote.name > prev) {
+                        lastConfirmedByNs[ns] = remote.name
+                    }
+                }
+            }
+
+            // Download whole files not yet verified & stored locally
             val plan = filesToSync.filter { remote ->
                 remote.size > 0 && !(remote.complete && store.isFileVerifiedComplete(remote.name))
             }
 
             val totalBytes = plan.sumOf { it.size }
             if (totalBytes == 0L) {
+                var deletedCount = 0
+                for ((_, upToFile) in lastConfirmedByNs) {
+                    deletedCount += deleteRemoteUpTo(client, upToFile)
+                }
+                val status = if (deletedCount > 0) {
+                    "Cleaned up $deletedCount already-synced files"
+                } else {
+                    "Already up to date (${filesToSync.size} files)"
+                }
                 val done = SyncProgress(
                     isSyncing = false,
-                    statusText = "Already up to date (${filesToSync.size} files)",
+                    statusText = status,
                     lastSyncedAtMs = System.currentTimeMillis(),
                 )
                 onProgress(done)
@@ -115,6 +122,17 @@ class SyncManager(
                 if (remote.complete) {
                     store.markFileVerifiedComplete(remote.name)
                 }
+                val ns = namespaceOf(remote.name)
+                if (ns != null) {
+                    val prev = lastConfirmedByNs[ns]
+                    if (prev == null || remote.name > prev) {
+                        lastConfirmedByNs[ns] = remote.name
+                    }
+                }
+            }
+
+            for ((_, upToFile) in lastConfirmedByNs) {
+                deleteRemoteUpTo(client, upToFile)
             }
 
             val done = SyncProgress(
@@ -131,18 +149,12 @@ class SyncManager(
         }
     }
 
-    private data class ManifestResult(
-        val parsed: SyncManifest,
-        val rawMetaJson: String,
-    )
-
-    private suspend fun awaitManifest(client: NusBleClient): ManifestResult =
+    private suspend fun awaitManifest(client: NusBleClient): SyncManifest =
         withTimeout(10_000L) {
             for (line in client.incomingLines) {
                 if (line.startsWith("0DB:MANIFEST:")) {
                     val jsonStr = line.removePrefix("0DB:MANIFEST:")
                     val obj = JSONObject(jsonStr)
-                    val metaObj = obj.getJSONObject("meta")
                     val filesArr = obj.getJSONArray("files")
                     val files = buildList {
                         for (i in 0 until filesArr.length()) {
@@ -156,19 +168,31 @@ class SyncManager(
                             )
                         }
                     }
-                    return@withTimeout ManifestResult(
-                        parsed = SyncManifest(
-                            meta = LocalCsvStore.parseMeta(metaObj),
-                            files = files,
-                        ),
-                        rawMetaJson = metaObj.toString(),
-                    )
+                    return@withTimeout SyncManifest(files = files)
                 } else if (line.startsWith("0DB:ERR:")) {
                     throw IllegalStateException(line.removePrefix("0DB:ERR:"))
                 }
             }
             throw IllegalStateException("Watch disconnected before sending manifest")
         }
+
+    private fun namespaceOf(filename: String): String? {
+        return BIO_FILE_REGEX.matchEntire(filename)?.groupValues?.get(1)
+    }
+
+    private suspend fun deleteRemoteUpTo(client: NusBleClient, upToFilename: String): Int {
+        client.sendCommand("DB.deleteUpTo(\"$upToFilename\")")
+        return withTimeout(10_000L) {
+            for (line in client.incomingLines) {
+                if (line.startsWith("0DB:DEL:")) {
+                    return@withTimeout line.removePrefix("0DB:DEL:").toIntOrNull() ?: 0
+                } else if (line.startsWith("0DB:ERR:")) {
+                    throw IllegalStateException(line.removePrefix("0DB:ERR:"))
+                }
+            }
+            throw IllegalStateException("Watch disconnected before confirming delete up to $upToFilename")
+        }
+    }
 
     private suspend fun streamFileToDisk(
         client: NusBleClient,

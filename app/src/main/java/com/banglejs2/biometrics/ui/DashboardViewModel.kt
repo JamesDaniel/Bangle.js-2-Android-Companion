@@ -124,10 +124,32 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun shareCsv(namespace: String, dateYyyyMmDd: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val src = store.getCsvFile("bio", namespace, dateYyyyMmDd) ?: return@launch
+            val srcFiles = store.getCsvFiles("bio", namespace)
+            if (srcFiles.isEmpty()) return@launch
+
             val exportDir = File(app.cacheDir, "exports").apply { mkdirs() }
             val exportFile = File(exportDir, store.getExportFilename("bio", namespace, dateYyyyMmDd))
-            src.copyTo(exportFile, overwrite = true)
+            var exportedRows = 0
+            exportFile.bufferedWriter().use { writer ->
+                for (src in srcFiles) {
+                    src.bufferedReader().useLines { lines ->
+                        lines.forEach { raw ->
+                            val commaIdx = raw.indexOf(',')
+                            if (commaIdx <= 0) return@forEach
+                            val tsMs = raw.substring(0, commaIdx).trim().toLongOrNull() ?: return@forEach
+                            if (tsMs >= 0L && LocalCsvStore.utcDateOf(tsMs) == dateYyyyMmDd) {
+                                writer.write(raw)
+                                writer.newLine()
+                                exportedRows++
+                            }
+                        }
+                    }
+                }
+            }
+            if (exportedRows == 0) {
+                exportFile.delete()
+                return@launch
+            }
 
             val uri: Uri = FileProvider.getUriForFile(
                 app,

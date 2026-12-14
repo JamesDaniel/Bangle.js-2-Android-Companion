@@ -47,4 +47,4 @@ adb shell am start -n com.banglejs2.biometrics/.MainActivity
 ## Usage Notes
 
 - Bangle.js 2 only supports **one active BLE connection at a time**. Disconnect the Espruino Web IDE (or Gadgetbridge) before tapping **Sync Now**.
-- Synced `0db.meta.json` and daily CSV files are stored in the app's internal `filesDir/0db/` directory and mirrored incrementally by byte offset.
+- Synced `0db` CSV files are stored in the app's internal `filesDir/0db/` directory and verified on download.

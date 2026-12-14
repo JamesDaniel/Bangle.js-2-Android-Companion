@@ -29,8 +29,8 @@ object BiometricsParser {
     private const val STILL_DIFF_THRESHOLD = 0.25f
 
     fun loadDay(store: LocalCsvStore, dateYyyyMmDd: String): DayBiometricsSummary {
-        val hrmFile = store.getCsvFile("bio", "hrm", dateYyyyMmDd)
-        val accelFile = store.getCsvFile("bio", "accel", dateYyyyMmDd)
+        val hrmFiles = store.getCsvFiles("bio", "hrm")
+        val accelFiles = store.getCsvFiles("bio", "accel")
 
         val bpmSums = FloatArray(1440)
         val bpmCounts = IntArray(1440)
@@ -40,8 +40,8 @@ object BiometricsParser {
         var totalBpmSum = 0L
         var hrmSamples = 0
 
-        if (hrmFile != null) {
-            parseHrmFile(hrmFile) { minute, bpm ->
+        for (hrmFile in hrmFiles) {
+            parseHrmFile(hrmFile, dateYyyyMmDd) { minute, bpm ->
                 bpmSums[minute] += bpm
                 bpmCounts[minute]++
                 latestBpm = bpm.roundToInt()
@@ -57,8 +57,8 @@ object BiometricsParser {
         val moveCounts = IntArray(1440)
         var accelSamples = 0
 
-        if (accelFile != null) {
-            parseAccelFile(accelFile) { minute, totalDiff ->
+        for (accelFile in accelFiles) {
+            parseAccelFile(accelFile, dateYyyyMmDd) { minute, totalDiff ->
                 moveSums[minute] += totalDiff
                 moveCounts[minute]++
                 accelSamples++
@@ -117,26 +117,34 @@ object BiometricsParser {
         )
     }
 
-    private fun parseHrmFile(file: File, onRow: (minute: Int, bpm: Float) -> Unit) {
+    private fun parseHrmFile(
+        file: File,
+        dateYyyyMmDd: String,
+        onRow: (minute: Int, bpm: Float) -> Unit,
+    ) {
         file.bufferedReader().useLines { lines ->
             lines.forEach { line ->
                 if (line.startsWith("#")) return@forEach
                 val parts = line.split(',')
                 if (parts.size < 2) return@forEach
-                val minute = parseMinuteOfDay(parts[0]) ?: return@forEach
+                val minute = parseMinuteOfDayForDate(parts[0], dateYyyyMmDd) ?: return@forEach
                 val bpm = parts[1].toFloatOrNull() ?: return@forEach
                 if (bpm > 0f) onRow(minute, bpm)
             }
         }
     }
 
-    private fun parseAccelFile(file: File, onRow: (minute: Int, totalDiff: Float) -> Unit) {
+    private fun parseAccelFile(
+        file: File,
+        dateYyyyMmDd: String,
+        onRow: (minute: Int, totalDiff: Float) -> Unit,
+    ) {
         file.bufferedReader().useLines { lines ->
             lines.forEach { line ->
                 if (line.startsWith("#")) return@forEach
                 val parts = line.split(',')
                 if (parts.size < 7) return@forEach
-                val minute = parseMinuteOfDay(parts[0]) ?: return@forEach
+                val minute = parseMinuteOfDayForDate(parts[0], dateYyyyMmDd) ?: return@forEach
                 val dx = parts[4].toFloatOrNull() ?: return@forEach
                 val dy = parts[5].toFloatOrNull() ?: return@forEach
                 val dz = parts[6].toFloatOrNull() ?: return@forEach
@@ -145,11 +153,10 @@ object BiometricsParser {
         }
     }
 
-    private fun parseMinuteOfDay(hhMmSs: String): Int? {
-        if (hhMmSs.length < 5) return null
-        val h = hhMmSs.substring(0, 2).toIntOrNull() ?: return null
-        val m = hhMmSs.substring(3, 5).toIntOrNull() ?: return null
-        val idx = h * 60 + m
-        return if (idx in 0..1439) idx else null
+    private fun parseMinuteOfDayForDate(epochMsStr: String, dateYyyyMmDd: String): Int? {
+        val tsMs = epochMsStr.trim().toLongOrNull() ?: return null
+        if (tsMs < 0L) return null
+        if (LocalCsvStore.utcDateOf(tsMs) != dateYyyyMmDd) return null
+        return ((tsMs / 60_000L) % 1440L).toInt()
     }
 }
