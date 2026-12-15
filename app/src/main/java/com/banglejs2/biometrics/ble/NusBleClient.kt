@@ -43,7 +43,7 @@ class NusBleClient(private val context: Context) {
     private var gatt: BluetoothGatt? = null
     private var txChar: BluetoothGattCharacteristic? = null
     private var rxChar: BluetoothGattCharacteristic? = null
-    private var chunkPayloadBytes: Int = 20
+    private val txChunkBytes: Int = 20
 
     private val writeMutex = Mutex()
     private var writeCompletion: CompletableDeferred<Unit>? = null
@@ -51,6 +51,9 @@ class NusBleClient(private val context: Context) {
     private var descriptorCompletion: CompletableDeferred<Unit>? = null
 
     private val rxLineBuffer = StringBuilder()
+    @Volatile
+    var rxBytesTotal: Long = 0L
+        private set
     val incomingLines = Channel<String>(capacity = Channel.UNLIMITED)
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -63,7 +66,7 @@ class NusBleClient(private val context: Context) {
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                gatt.requestMtu(247)
+                gatt.requestMtu(131)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectCompletion?.completeExceptionally(
                     IllegalStateException("Disconnected from watch"),
@@ -73,9 +76,6 @@ class NusBleClient(private val context: Context) {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) {
-                chunkPayloadBytes = (mtu - 3).coerceAtMost(240)
-            }
             gatt.discoverServices()
         }
 
@@ -165,6 +165,7 @@ class NusBleClient(private val context: Context) {
     }
 
     private fun handleRxBytes(bytes: ByteArray) {
+        rxBytesTotal += bytes.size
         val text = String(bytes, StandardCharsets.UTF_8)
         synchronized(rxLineBuffer) {
             rxLineBuffer.append(text)
@@ -218,7 +219,7 @@ class NusBleClient(private val context: Context) {
 
         var offset = 0
         while (offset < payload.size) {
-            val end = (offset + chunkPayloadBytes).coerceAtMost(payload.size)
+            val end = (offset + txChunkBytes).coerceAtMost(payload.size)
             val chunk = payload.copyOfRange(offset, end)
             val ack = CompletableDeferred<Unit>()
             writeCompletion = ack
@@ -240,6 +241,9 @@ class NusBleClient(private val context: Context) {
             if (!started) throw IllegalStateException("Failed to initiate BLE write")
             withTimeout(5_000L) { ack.await() }
             offset = end
+            if (offset < payload.size) {
+                delay(20L)
+            }
         }
     }
 

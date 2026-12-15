@@ -3,11 +3,6 @@ package com.banglejs2.biometrics.storage
 data class RemoteFileInfo(
     val name: String,
     val size: Long,
-    val complete: Boolean = false,
-)
-
-data class SyncManifest(
-    val files: List<RemoteFileInfo>,
 )
 
 data class SyncProgress(

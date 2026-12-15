@@ -1,7 +1,6 @@
 package com.banglejs2.biometrics.storage
 
 import android.content.Context
-import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Calendar
@@ -11,36 +10,6 @@ import java.util.TimeZone
 class LocalCsvStore(context: Context) {
 
     private val rootDir: File = File(context.filesDir, "0db").apply { mkdirs() }
-    private val verifiedFile: File = File(rootDir, "verified_complete.json")
-
-    fun isFileVerifiedComplete(filename: String): Boolean {
-        val file = File(rootDir, filename)
-        if (!file.exists()) return false
-        val map = loadVerifiedMap()
-        return map[filename] == true
-    }
-
-    fun markFileVerifiedComplete(filename: String) {
-        val map = loadVerifiedMap().toMutableMap()
-        map[filename] = true
-        val obj = JSONObject()
-        map.forEach { (k, v) -> obj.put(k, v) }
-        verifiedFile.writeText(obj.toString())
-    }
-
-    private fun loadVerifiedMap(): Map<String, Boolean> {
-        if (!verifiedFile.exists()) return emptyMap()
-        return runCatching {
-            val obj = JSONObject(verifiedFile.readText())
-            val map = mutableMapOf<String, Boolean>()
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                map[k] = obj.optBoolean(k, false)
-            }
-            map
-        }.getOrDefault(emptyMap())
-    }
 
     fun getTempFile(filename: String): File = File(rootDir, "$filename.tmp")
 
@@ -54,18 +23,10 @@ class LocalCsvStore(context: Context) {
         }
     }
 
-    fun verifyDownloadedFile(
-        file: File,
-        expectedSize: Long,
-        isComplete: Boolean,
-    ): String? {
+    fun verifyDownloadedFile(file: File, expectedSize: Long): String? {
         if (!file.exists()) return "Missing temp file"
-        if (isComplete) {
-            if (file.length() != expectedSize) {
-                return "Size mismatch: got ${file.length()} B, expected $expectedSize B"
-            }
-        } else if (file.length() < expectedSize) {
-            return "Truncated download: got ${file.length()} B, expected at least $expectedSize B"
+        if (file.length() != expectedSize) {
+            return "Size mismatch: got ${file.length()} B, expected $expectedSize B"
         }
 
         file.bufferedReader().useLines { lines ->
@@ -88,7 +49,6 @@ class LocalCsvStore(context: Context) {
                 }
             }
         }
-
         return null
     }
 
