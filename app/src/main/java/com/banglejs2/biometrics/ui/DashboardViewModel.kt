@@ -9,12 +9,11 @@ import androidx.lifecycle.AndroidViewModel
 import java.io.File
 import androidx.lifecycle.viewModelScope
 import com.banglejs2.biometrics.ble.BangleScanner
+import com.banglejs2.biometrics.ble.BleCommandRunner
 import com.banglejs2.biometrics.ble.ScannedWatch
-import com.banglejs2.biometrics.ble.SyncManager
 import com.banglejs2.biometrics.data.BiometricsParser
 import com.banglejs2.biometrics.data.DayBiometricsSummary
 import com.banglejs2.biometrics.storage.LocalCsvStore
-import com.banglejs2.biometrics.storage.SyncProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,11 +30,14 @@ data class DashboardUiState(
     val isScanning: Boolean = false,
     val scannedWatches: List<ScannedWatch> = emptyList(),
     val scanError: String? = null,
-    val syncProgress: SyncProgress = SyncProgress(),
     val availableDates: List<String> = emptyList(),
     val selectedDate: String? = null,
     val daySummary: DayBiometricsSummary? = null,
     val totalStoredBytes: Long = 0L,
+    val isBleCommandRunning: Boolean = false,
+    val bleCommandStatus: String? = null,
+    val bleCommandError: String? = null,
+    val syncableFiles: List<String> = emptyList(),
 )
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -43,7 +45,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val prefs = application.getSharedPreferences("bangle_prefs", Context.MODE_PRIVATE)
     private val store = LocalCsvStore(application)
     private val scanner = BangleScanner(application)
-    private val syncManager = SyncManager(application, store)
+    private val bleCommands = BleCommandRunner(application)
 
     private val _uiState = MutableStateFlow(
         DashboardUiState(
@@ -88,28 +90,102 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         stopScan()
     }
 
-    fun syncNow() {
+    private fun runBleCommand(
+        label: String,
+        block: suspend (String) -> String,
+    ) {
         val address = _uiState.value.watchAddress ?: return
-        if (_uiState.value.syncProgress.isSyncing) return
+        if (_uiState.value.isBleCommandRunning) return
 
+        _uiState.update {
+            it.copy(
+                isBleCommandRunning = true,
+                bleCommandStatus = "Running $label...",
+                bleCommandError = null,
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                syncManager.sync(address) { progress ->
-                    _uiState.update { it.copy(syncProgress = progress) }
+                val result = block(address)
+                _uiState.update {
+                    it.copy(
+                        isBleCommandRunning = false,
+                        bleCommandStatus = result,
+                        bleCommandError = null,
+                    )
                 }
-                refreshLocalData()
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
-                        syncProgress = SyncProgress(
-                            isSyncing = false,
-                            statusText = "Sync failed",
-                            errorMessage = e.message ?: "Unknown BLE error",
-                        ),
+                        isBleCommandRunning = false,
+                        bleCommandStatus = "$label failed",
+                        bleCommandError = e.message ?: "Unknown BLE error",
                     )
                 }
             }
         }
+    }
+
+    fun bleLoadListOfAllFiles() = runBleCommand("BLE.loadListOfAllFiles()") { address ->
+        bleCommands.loadListOfAllFiles(address)
+    }
+
+    fun bleListSyncableFiles() = runBleCommand("BLE.listSyncableFiles()") { address ->
+        val files = bleCommands.listSyncableFiles(address)
+        _uiState.update { it.copy(syncableFiles = files) }
+        if (files.isEmpty()) "0 syncable files" else "${files.size} syncable file(s)"
+    }
+
+    fun bleDownloadFiles() {
+        val filenames = _uiState.value.syncableFiles
+        if (filenames.isEmpty()) return
+        runBleCommand("Download Files") { address ->
+            val result = bleCommands.downloadFiles(
+                watchAddress = address,
+                filenames = filenames,
+                store = store,
+                onStatus = { status ->
+                    _uiState.update { it.copy(bleCommandStatus = status) }
+                },
+            )
+            refreshLocalData()
+            result
+        }
+    }
+
+    fun bleDeleteFiles() {
+        val filenames = _uiState.value.syncableFiles
+        if (filenames.isEmpty()) return
+        runBleCommand("Delete Files") { address ->
+            bleCommands.deleteFiles(
+                watchAddress = address,
+                filenames = filenames,
+                onBatchDeleted = { batch ->
+                    _uiState.update { state ->
+                        state.copy(syncableFiles = state.syncableFiles.filterNot { it in batch })
+                    }
+                },
+                onStatus = { status ->
+                    _uiState.update { it.copy(bleCommandStatus = status) }
+                },
+            )
+        }
+    }
+
+    fun bleGetStorageMeta() = runBleCommand("BLE.getStorageMeta()") { address ->
+        bleCommands.getStorageMeta(address)
+    }
+
+    fun bleCompactStorage() = runBleCommand("BLE.compactStorage()") { address ->
+        bleCommands.compactStorage(address)
+    }
+
+    fun bleStartBio() = runBleCommand("BLE.startBio()") { address ->
+        bleCommands.startBio(address)
+    }
+
+    fun bleStopBio() = runBleCommand("BLE.stopBio()") { address ->
+        bleCommands.stopBio(address)
     }
 
     fun selectDate(dateYyyyMmDd: String) {

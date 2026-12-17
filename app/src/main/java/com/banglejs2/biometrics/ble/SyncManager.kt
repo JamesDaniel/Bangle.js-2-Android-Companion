@@ -2,9 +2,9 @@ package com.banglejs2.biometrics.ble
 
 import android.content.Context
 import com.banglejs2.biometrics.storage.LocalCsvStore
-import com.banglejs2.biometrics.storage.RemoteFileInfo
 import com.banglejs2.biometrics.storage.SyncProgress
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
@@ -16,6 +16,9 @@ class SyncManager(
 
     companion object {
         private val BIO_FILE_REGEX = Regex("""^0db\.[0-9a-z]{8}\.bio\.(hrm|accel)\.csv$""")
+        private const val DELETE_BATCH_SIZE = 10
+        private const val COMPACT_GARBAGE_THRESHOLD_MB = 1.0
+        private const val COMPACT_LOW_FREE_THRESHOLD_MB = 1.0
     }
 
     suspend fun sync(
@@ -27,13 +30,14 @@ class SyncManager(
             onProgress(SyncProgress(isSyncing = true, statusText = "Connecting to watch..."))
             client.connect(deviceAddress)
 
-            onProgress(SyncProgress(isSyncing = true, statusText = "Fetching 0db index..."))
-            client.sendCommand("DB.syncManifest(\"bio\")")
-            val indexFiles = awaitIndex(client)
+            onProgress(SyncProgress(isSyncing = true, statusText = "Scanning watch storage..."))
+            loadAllFiles(client)
 
-            val filesToSync = indexFiles
-                .filter { BIO_FILE_REGEX.matches(it.name) && it.size > 0L }
-                .distinctBy { it.name }
+            onProgress(SyncProgress(isSyncing = true, statusText = "Listing syncable files..."))
+            val filesToSync = listSyncableFiles(client)
+                .filter { BIO_FILE_REGEX.matches(it) }
+                .distinct()
+                .sorted()
 
             if (filesToSync.isEmpty()) {
                 val done = SyncProgress(
@@ -45,60 +49,63 @@ class SyncManager(
                 return done
             }
 
-            val totalBytes = filesToSync.sumOf { it.size }
             var transferred = 0L
-            var syncedCount = 0
-            // Last file received and verified per namespace (each namespace has its own index).
-            val lastSyncedByNs = mutableMapOf<String, String>()
+            val syncedFiles = mutableListOf<String>()
 
-            for ((idx, remote) in filesToSync.withIndex()) {
-                val tmpFile = store.getTempFile(remote.name)
+            for ((idx, filename) in filesToSync.withIndex()) {
+                val tmpFile = store.getTempFile(filename)
                 if (tmpFile.exists()) tmpFile.delete()
 
-                val expectedSize = streamFileToDisk(
+                val bytes = streamFileToDisk(
                     client = client,
-                    filename = remote.name,
+                    filename = filename,
                     fileIndex = idx + 1,
                     fileTotal = filesToSync.size,
                     destFile = tmpFile,
                     baseTransferred = transferred,
-                    totalBytes = totalBytes,
                     onProgress = onProgress,
                 )
 
-                if (expectedSize == null) {
+                if (bytes == 0L) {
                     tmpFile.delete()
+                    syncedFiles.add(filename)
                     continue
                 }
 
-                transferred += tmpFile.length()
-                val verifyErr = store.verifyDownloadedFile(tmpFile, expectedSize)
-                if (verifyErr != null) {
-                    tmpFile.delete()
-                    throw IllegalStateException("Verification failed for ${remote.name}: $verifyErr")
-                }
-
-                store.commitTempFile(remote.name)
-                syncedCount++
-                namespaceOf(remote.name)?.let { lastSyncedByNs[it] = remote.name }
+                store.commitTempFile(filename)
+                transferred += bytes
+                syncedFiles.add(filename)
             }
 
-            // Every file above was downloaded and verified (any failure aborts the sync), so ack
-            // by asking the watch to delete, per namespace index, up to the last file we received.
-            // Files that closed after the index was sent are not in the index and are kept.
-            for ((_, upToFile) in lastSyncedByNs) {
-                deleteRemoteUpTo(client, upToFile)
+            if (syncedFiles.isNotEmpty()) {
+                onProgress(
+                    SyncProgress(
+                        isSyncing = true,
+                        statusText = "Deleting ${syncedFiles.size} synced file(s) from watch...",
+                        bytesTransferred = transferred,
+                    ),
+                )
+                for (batch in syncedFiles.chunked(DELETE_BATCH_SIZE)) {
+                    deleteRemoteFiles(client, batch)
+                }
+            }
+
+            val meta = fetchStorageMeta(client)
+            if (meta != null && shouldCompact(meta)) {
+                onProgress(
+                    SyncProgress(
+                        isSyncing = true,
+                        statusText = "Compacting watch storage...",
+                        bytesTransferred = transferred,
+                    ),
+                )
+                compactRemoteStorage(client)
             }
 
             val done = SyncProgress(
                 isSyncing = false,
-                statusText = if (syncedCount == 0) {
-                    "No 'bio' CSV files remaining on watch"
-                } else {
-                    "Synced ${formatBytes(transferred)} ($syncedCount files)"
-                },
+                statusText = "Synced ${formatBytes(transferred)} (${syncedFiles.size} files)",
                 bytesTransferred = transferred,
-                totalBytesToSync = totalBytes,
                 lastSyncedAtMs = System.currentTimeMillis(),
             )
             onProgress(done)
@@ -108,83 +115,37 @@ class SyncManager(
         }
     }
 
-    private suspend fun awaitIndex(client: NusBleClient): List<RemoteFileInfo> {
-        var lastLine: String? = null
-        val began = withTimeoutOrNull(20_000L) {
-            for (line in client.incomingLines) {
-                val clean = line.trimStart('>', ' ')
-                lastLine = clean
-                if (clean.startsWith("0DB:INDEX:BEGIN:")) {
+    private suspend fun loadAllFiles(client: NusBleClient) {
+        client.sendCommand("BLE.loadListOfAllFiles()")
+        waitForLine(client, timeoutMs = 30_000L, label = "BLE:LOADED") { it == "BLE:LOADED" }
+    }
+
+    private suspend fun listSyncableFiles(client: NusBleClient): List<String> {
+        client.sendCommand("BLE.listSyncableFiles()")
+        val files = mutableListOf<String>()
+        var started = false
+        val completed = withTimeoutOrNull(30_000L) {
+            for (raw in client.incomingLines) {
+                val clean = raw.trimStart('>', ' ').trim()
+                if (clean.isEmpty()) continue
+                if (clean.startsWith("BLE:ERR:")) {
+                    throw IllegalStateException(clean.removePrefix("BLE:ERR:"))
+                }
+                if (clean.startsWith("BLE:FILES:BEGIN:")) {
+                    started = true
+                    continue
+                }
+                if (clean == "BLE:FILES:END") {
                     return@withTimeoutOrNull true
-                } else if (clean.startsWith("0DB:ERR:")) {
-                    throw IllegalStateException(clean.removePrefix("0DB:ERR:"))
+                }
+                if (started && !isConsoleNoise(clean)) {
+                    files.add(clean)
                 }
             }
-            throw IllegalStateException("Watch disconnected before sending index")
-        }
-        if (began == null) {
-            throw IllegalStateException(
-                "Timed out waiting for 0DB:INDEX:BEGIN (rx=${client.rxBytesTotal}, last: ${lastLine ?: "none"})",
-            )
-        }
-
-        val files = mutableListOf<RemoteFileInfo>()
-        while (true) {
-            val lineResult = withTimeoutOrNull(15_000L) {
-                client.incomingLines.receiveCatching()
-            } ?: throw IllegalStateException("Timed out receiving index (rx=${client.rxBytesTotal})")
-
-            val line = lineResult.getOrNull()
-                ?: throw IllegalStateException("Watch disconnected while sending index")
-
-            val clean = line.trimStart('>', ' ')
-            if (clean == "0DB:INDEX:END") break
-            if (clean.endsWith("0DB:INDEX:END")) {
-                val before = clean.removeSuffix("0DB:INDEX:END").trim()
-                parseIndexLine(before)?.let { files.add(it) }
-                break
-            }
-            if (clean.startsWith("0DB:ERR:")) {
-                throw IllegalStateException(clean.removePrefix("0DB:ERR:"))
-            }
-            if (isConsoleNoise(clean)) continue
-
-            parseIndexLine(clean)?.let { files.add(it) }
-        }
+            false
+        } ?: throw IllegalStateException("Timed out waiting for BLE:FILES:END (rx=${client.rxBytesTotal})")
+        if (!completed) throw IllegalStateException("Watch disconnected before BLE:FILES:END")
         return files
-    }
-
-    private fun parseIndexLine(line: String): RemoteFileInfo? {
-        val commaIdx = line.indexOf(',')
-        if (commaIdx <= 0) return null
-        val name = line.substring(0, commaIdx).trim()
-        val size = line.substring(commaIdx + 1).trim().toLongOrNull() ?: return null
-        return RemoteFileInfo(name = name, size = size)
-    }
-
-    private fun namespaceOf(filename: String): String? {
-        return BIO_FILE_REGEX.matchEntire(filename)?.groupValues?.get(1)
-    }
-
-    private suspend fun deleteRemoteUpTo(client: NusBleClient, upToFilename: String): Int {
-        client.sendCommand("DB.deleteUpTo(\"$upToFilename\")")
-        var lastLine: String? = null
-        val count = withTimeoutOrNull(60_000L) {
-            // The watch erases the files, rebuilds its index, then replies.
-            for (line in client.incomingLines) {
-                val clean = line.trimStart('>', ' ')
-                lastLine = clean
-                if (clean.startsWith("0DB:DEL:")) {
-                    return@withTimeoutOrNull clean.removePrefix("0DB:DEL:").toIntOrNull() ?: 0
-                } else if (clean.startsWith("0DB:ERR:")) {
-                    throw IllegalStateException(clean.removePrefix("0DB:ERR:"))
-                }
-            }
-            throw IllegalStateException("Watch disconnected before confirming delete up to $upToFilename")
-        }
-        return count ?: throw IllegalStateException(
-            "Timed out waiting for 0DB:DEL for $upToFilename (rx=${client.rxBytesTotal}, last: ${lastLine ?: "none"})",
-        )
     }
 
     private suspend fun streamFileToDisk(
@@ -194,44 +155,22 @@ class SyncManager(
         fileTotal: Int,
         destFile: File,
         baseTransferred: Long,
-        totalBytes: Long,
         onProgress: (SyncProgress) -> Unit,
-    ): Long? {
+    ): Long {
         onProgress(
             SyncProgress(
                 isSyncing = true,
                 statusText = "Downloading ($fileIndex/$fileTotal) $filename...",
                 currentFile = filename,
                 bytesTransferred = baseTransferred,
-                totalBytesToSync = totalBytes,
             ),
         )
-        client.sendCommand("DB.syncFile(\"$filename\")")
+        client.sendCommand("BLE.sendFiles([\"${escapeJs(filename)}\"])")
 
-        // 1. Wait for 0DB:BEGIN:<size> or 0DB:SKIP
-        var lastLine: String? = null
-        var skipped = false
-        val expectedSize = withTimeoutOrNull(20_000L) {
-            for (line in client.incomingLines) {
-                val clean = line.trimStart('>', ' ')
-                lastLine = clean
-                if (clean == "0DB:SKIP") {
-                    skipped = true
-                    return@withTimeoutOrNull 0L
-                } else if (clean.startsWith("0DB:BEGIN:")) {
-                    return@withTimeoutOrNull clean.removePrefix("0DB:BEGIN:").toLongOrNull() ?: 0L
-                } else if (clean.startsWith("0DB:ERR:")) {
-                    throw IllegalStateException(clean.removePrefix("0DB:ERR:"))
-                }
-            }
-            throw IllegalStateException("Watch disconnected before file start")
-        } ?: throw IllegalStateException(
-            "Timed out waiting for 0DB:BEGIN for $filename (rx=${client.rxBytesTotal}, last: ${lastLine ?: "none"})",
-        )
+        waitForLine(client, timeoutMs = 20_000L, label = "BLE:STREAM:BEGIN") {
+            it == "BLE:STREAM:BEGIN"
+        }
 
-        if (skipped) return null
-
-        // 2. Stream raw CSV lines until 0DB:EOF (with per-line idle timeout)
         var fileBytes = 0L
         var lastUiUpdateBytes = 0L
         BufferedWriter(FileWriter(destFile, false)).use { writer ->
@@ -242,12 +181,11 @@ class SyncManager(
 
                 val rawLine = lineResult.getOrNull()
                     ?: throw IllegalStateException("Watch disconnected mid-transfer")
-                // Strip REPL prompts (">") that Espruino can prepend to any line.
                 val line = rawLine.trimStart('>', ' ')
 
-                if (line == "0DB:EOF") break
-                if (line.endsWith("0DB:EOF")) {
-                    val before = line.removeSuffix("0DB:EOF")
+                if (line == "BLE:STREAM:END") break
+                if (line.endsWith("BLE:STREAM:END")) {
+                    val before = line.removeSuffix("BLE:STREAM:END")
                     if (before.isNotEmpty() && !isConsoleNoise(before)) {
                         writer.write(before)
                         writer.write("\n")
@@ -255,8 +193,8 @@ class SyncManager(
                     }
                     break
                 }
-                if (line.startsWith("0DB:ERR:")) {
-                    throw IllegalStateException(line.removePrefix("0DB:ERR:"))
+                if (line.startsWith("BLE:ERR:")) {
+                    throw IllegalStateException(line.removePrefix("BLE:ERR:"))
                 }
                 if (isConsoleNoise(line)) continue
 
@@ -272,14 +210,71 @@ class SyncManager(
                             statusText = "Downloading ($fileIndex/$fileTotal) $filename...",
                             currentFile = filename,
                             bytesTransferred = baseTransferred + fileBytes,
-                            totalBytesToSync = totalBytes,
                         ),
                     )
                 }
             }
         }
-        return expectedSize
+        return fileBytes
     }
+
+    private suspend fun deleteRemoteFiles(client: NusBleClient, filenames: List<String>): Int {
+        val arrayArg = filenames.joinToString(",") { "\"${escapeJs(it)}\"" }
+        client.sendCommand("BLE.delete([$arrayArg])")
+        val line = waitForLine(client, timeoutMs = 30_000L, label = "BLE:DEL") {
+            it.startsWith("BLE:DEL:")
+        }
+        return line.removePrefix("BLE:DEL:").toIntOrNull() ?: 0
+    }
+
+    private suspend fun fetchStorageMeta(client: NusBleClient): JSONObject? {
+        client.sendCommand("BLE.getStorageMeta()")
+        val line = waitForLine(client, timeoutMs = 15_000L, label = "BLE:META") {
+            it.startsWith("BLE:META:")
+        }
+        return runCatching { JSONObject(line.removePrefix("BLE:META:")) }.getOrNull()
+    }
+
+    private fun shouldCompact(meta: JSONObject): Boolean {
+        val garbageMb = meta.optDouble("garbageMb", 0.0)
+        val freeWritableMb = meta.optDouble("freeWritableMb", Double.MAX_VALUE)
+        return garbageMb >= COMPACT_GARBAGE_THRESHOLD_MB ||
+            (freeWritableMb < COMPACT_LOW_FREE_THRESHOLD_MB && garbageMb > 0.0)
+    }
+
+    private suspend fun compactRemoteStorage(client: NusBleClient) {
+        client.sendCommand("BLE.compactStorage()")
+        waitForLine(client, timeoutMs = 60_000L, label = "BLE:COMPACTED") { it == "BLE:COMPACTED" }
+    }
+
+    private suspend fun waitForLine(
+        client: NusBleClient,
+        timeoutMs: Long,
+        label: String,
+        predicate: (String) -> Boolean,
+    ): String {
+        var lastLine: String? = null
+        val result = withTimeoutOrNull(timeoutMs) {
+            for (raw in client.incomingLines) {
+                val clean = raw.trimStart('>', ' ').trim()
+                if (clean.isEmpty()) continue
+                lastLine = clean
+                if (clean.startsWith("BLE:ERR:")) {
+                    throw IllegalStateException(clean.removePrefix("BLE:ERR:"))
+                }
+                if (predicate(clean)) {
+                    return@withTimeoutOrNull clean
+                }
+            }
+            throw IllegalStateException("Watch disconnected before $label")
+        }
+        return result ?: throw IllegalStateException(
+            "Timed out waiting for $label (rx=${client.rxBytesTotal}, last: ${lastLine ?: "none"})",
+        )
+    }
+
+    private fun escapeJs(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
 
     private fun isConsoleNoise(line: String): Boolean {
         if (line.isEmpty()) return true

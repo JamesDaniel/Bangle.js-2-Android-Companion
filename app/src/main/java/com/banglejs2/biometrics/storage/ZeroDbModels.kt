@@ -1,10 +1,5 @@
 package com.banglejs2.biometrics.storage
 
-data class RemoteFileInfo(
-    val name: String,
-    val size: Long,
-)
-
 data class SyncProgress(
     val isSyncing: Boolean = false,
     val statusText: String = "Idle",

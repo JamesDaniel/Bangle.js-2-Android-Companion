@@ -23,35 +23,6 @@ class LocalCsvStore(context: Context) {
         }
     }
 
-    fun verifyDownloadedFile(file: File, expectedSize: Long): String? {
-        if (!file.exists()) return "Missing temp file"
-        if (file.length() != expectedSize) {
-            return "Size mismatch: got ${file.length()} B, expected $expectedSize B"
-        }
-
-        file.bufferedReader().useLines { lines ->
-            for (raw in lines) {
-                val line = raw.trim()
-                if (line.isEmpty() || line.startsWith("#")) continue
-
-                val parts = line.split(',')
-                if (parts.size < 2) return "Malformed CSV row: $line"
-
-                val tsMs = parts[0].toLongOrNull()
-                if (tsMs == null || tsMs < 0L) {
-                    return "Corrupted timestamp: ${parts[0]}"
-                }
-
-                for (i in 1 until parts.size) {
-                    if (parts[i].toDoubleOrNull() == null) {
-                        return "Corrupted number in row: $line"
-                    }
-                }
-            }
-        }
-        return null
-    }
-
     fun getSyncedBytes(filename: String): Long {
         val file = File(rootDir, filename)
         return if (file.exists()) file.length() else 0L

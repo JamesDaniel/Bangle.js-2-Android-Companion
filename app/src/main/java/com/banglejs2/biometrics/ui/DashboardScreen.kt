@@ -26,7 +26,6 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -114,83 +113,178 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Device & Sync Card
+            // 1. Device Card
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = state.watchName ?: "No watch selected",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = state.watchAddress ?: "Tap Select Watch to scan",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runWithBlePermission {
+                                showPicker = true
+                                viewModel.startScan()
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Default.Bluetooth, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (state.watchAddress == null) "Select" else "Change")
+                    }
+                }
+            }
+
+            // 1b. BLE Controls Card
+            val bleButtonsEnabled =
+                state.watchAddress != null && !state.isBleCommandRunning
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    Text(
+                        text = "BLE Commands",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = state.watchName ?: "No watch selected",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = state.watchAddress ?: "Tap Select Watch to scan",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleLoadListOfAllFiles() } },
+                        ) {
+                            Text("Load Files")
                         }
                         OutlinedButton(
-                            onClick = {
-                                runWithBlePermission {
-                                    showPicker = true
-                                    viewModel.startScan()
-                                }
-                            },
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleListSyncableFiles() } },
                         ) {
-                            Icon(Icons.Default.Bluetooth, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (state.watchAddress == null) "Select" else "Change")
+                            Text("List Syncable")
                         }
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = state.syncProgress.statusText,
-                            style = MaterialTheme.typography.bodyMedium,
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
                             modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            enabled = state.watchAddress != null && !state.syncProgress.isSyncing,
-                            onClick = { runWithBlePermission { viewModel.syncNow() } },
+                            onClick = { runWithBlePermission { viewModel.bleGetStorageMeta() } },
                         ) {
-                            Icon(Icons.Default.Sync, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Sync Now")
+                            Text("Storage Meta")
+                        }
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleCompactStorage() } },
+                        ) {
+                            Text("Compact")
                         }
                     }
 
-                    if (state.syncProgress.isSyncing) {
-                        val total = state.syncProgress.totalBytesToSync
-                        if (total > 0) {
-                            LinearProgressIndicator(
-                                progress = {
-                                    (state.syncProgress.bytesTransferred.toFloat() / total).coerceIn(0f, 1f)
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleStartBio() } },
+                        ) {
+                            Text("Start Bio")
+                        }
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleStopBio() } },
+                        ) {
+                            Text("Stop Bio")
                         }
                     }
 
-                    state.syncProgress.errorMessage?.let { err ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            enabled = bleButtonsEnabled && state.syncableFiles.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleDownloadFiles() } },
+                        ) {
+                            Text("Download Files")
+                        }
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled && state.syncableFiles.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleDeleteFiles() } },
+                        ) {
+                            Text("Delete Files")
+                        }
+                    }
+
+                    if (state.isBleCommandRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    state.bleCommandStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    state.bleCommandError?.let { err ->
                         Text(
                             text = err,
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                         )
+                    }
+
+                    if (state.syncableFiles.isNotEmpty()) {
+                        Text(
+                            text = "Syncable files (${state.syncableFiles.size}):",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        state.syncableFiles.take(10).forEach { filename ->
+                            Text(
+                                text = filename,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp),
+                            )
+                        }
+                        if (state.syncableFiles.size > 10) {
+                            Text(
+                                text = "...and ${state.syncableFiles.size - 10} more",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
@@ -268,7 +362,7 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
             } else {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "Sync your Bangle.js 2 to view heart rate, movement, and REM sleep trends.",
+                        text = "Download files from your Bangle.js 2 to view heart rate, movement, and REM sleep trends.",
                         modifier = Modifier.padding(16.dp),
                         style = MaterialTheme.typography.bodyMedium,
                     )
