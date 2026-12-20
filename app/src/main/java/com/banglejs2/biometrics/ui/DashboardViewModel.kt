@@ -234,6 +234,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         bleCommands.lightOff(address)
     }
 
+    fun bleSetTime() = runBleCommand("BLE.setTime()") { address ->
+        bleCommands.setTime(address)
+    }
+
     fun selectDate(dateYyyyMmDd: String) {
         viewModelScope.launch {
             val summary = withContext(Dispatchers.IO) {

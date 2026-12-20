@@ -328,6 +328,14 @@ class BleCommandRunner(private val context: Context) {
         }
     }
 
+    suspend fun setTime(watchAddress: String): String = withConnection(watchAddress) { client ->
+        val epochSeconds = System.currentTimeMillis() / 1000.0
+        client.sendCommand("BLE.setTime($epochSeconds)")
+        waitForSingleLine(client, timeoutMs = 15_000L) { line ->
+            line == "BLE:TIME:SET"
+        }
+    }
+
     private suspend fun waitForSingleLine(
         client: NusBleClient,
         timeoutMs: Long,
