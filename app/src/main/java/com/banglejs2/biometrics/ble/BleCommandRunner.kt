@@ -314,6 +314,20 @@ class BleCommandRunner(private val context: Context) {
         }
     }
 
+    suspend fun lightOn(watchAddress: String): String = withConnection(watchAddress) { client ->
+        client.sendCommand("BLE.lightOn()")
+        waitForSingleLine(client, timeoutMs = 15_000L) { line ->
+            line == "BLE:LIGHT:ON"
+        }
+    }
+
+    suspend fun lightOff(watchAddress: String): String = withConnection(watchAddress) { client ->
+        client.sendCommand("BLE.lightOff()")
+        waitForSingleLine(client, timeoutMs = 15_000L) { line ->
+            line == "BLE:LIGHT:OFF"
+        }
+    }
+
     private suspend fun waitForSingleLine(
         client: NusBleClient,
         timeoutMs: Long,

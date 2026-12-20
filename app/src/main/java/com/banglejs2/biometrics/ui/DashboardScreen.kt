@@ -227,6 +227,26 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleLightOn() } },
+                        ) {
+                            Text("Light On")
+                        }
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleLightOff() } },
+                        ) {
+                            Text("Light Off")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Button(
                             enabled = bleButtonsEnabled && state.syncableFiles.isNotEmpty(),
                             modifier = Modifier.weight(1f),

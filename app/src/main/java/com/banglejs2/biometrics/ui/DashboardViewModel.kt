@@ -226,6 +226,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         bleCommands.stopBio(address)
     }
 
+    fun bleLightOn() = runBleCommand("BLE.lightOn()") { address ->
+        bleCommands.lightOn(address)
+    }
+
+    fun bleLightOff() = runBleCommand("BLE.lightOff()") { address ->
+        bleCommands.lightOff(address)
+    }
+
     fun selectDate(dateYyyyMmDd: String) {
         viewModelScope.launch {
             val summary = withContext(Dispatchers.IO) {
