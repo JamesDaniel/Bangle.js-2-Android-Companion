@@ -140,17 +140,54 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun bleDownloadFiles() {
         val filenames = _uiState.value.syncableFiles
         if (filenames.isEmpty()) return
-        runBleCommand("Download Files") { address ->
-            val result = bleCommands.downloadFiles(
-                watchAddress = address,
-                filenames = filenames,
-                store = store,
-                onStatus = { status ->
-                    _uiState.update { it.copy(bleCommandStatus = status) }
-                },
+        val address = _uiState.value.watchAddress ?: return
+        if (_uiState.value.isBleCommandRunning) return
+
+        _uiState.update {
+            it.copy(
+                isBleCommandRunning = true,
+                bleCommandStatus = "Running Download Files...",
+                bleCommandError = null,
             )
-            refreshLocalData()
-            result
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = bleCommands.downloadFiles(
+                    watchAddress = address,
+                    filenames = filenames,
+                    store = store,
+                    onStatus = { status ->
+                        _uiState.update { it.copy(bleCommandStatus = status) }
+                    },
+                )
+                refreshLocalData()
+                val errorText = if (result.failedFiles.isEmpty()) {
+                    null
+                } else {
+                    val preview = result.failedFiles.take(5).joinToString("\n")
+                    val extra = if (result.failedFiles.size > 5) {
+                        "\n...and ${result.failedFiles.size - 5} more"
+                    } else {
+                        ""
+                    }
+                    "Failed files:\n$preview$extra"
+                }
+                _uiState.update {
+                    it.copy(
+                        isBleCommandRunning = false,
+                        bleCommandStatus = result.formatStatus(),
+                        bleCommandError = errorText,
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isBleCommandRunning = false,
+                        bleCommandStatus = "Download Files failed",
+                        bleCommandError = e.message ?: "Unknown BLE error",
+                    )
+                }
+            }
         }
     }
 

@@ -3,16 +3,38 @@ package com.banglejs2.biometrics.ble
 import android.content.Context
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileWriter
 import java.nio.charset.StandardCharsets
+import java.util.zip.CRC32
+
+data class DownloadFilesResult(
+    val totalFiles: Int,
+    val downloadedCount: Int,
+    val totalBytes: Long,
+    val failedFiles: List<String>,
+) {
+    fun formatStatus(): String {
+        val bytesText = when {
+            totalBytes < 1024 -> "$totalBytes B"
+            totalBytes < 1024 * 1024 -> String.format("%.1f KB", totalBytes / 1024.0)
+            else -> String.format("%.2f MB", totalBytes / (1024.0 * 1024.0))
+        }
+        return if (failedFiles.isEmpty()) {
+            "Downloaded $downloadedCount file(s) ($bytesText) · CRC32 verified"
+        } else {
+            "Downloaded $downloadedCount/$totalFiles file(s) ($bytesText) · ${failedFiles.size} failed CRC32"
+        }
+    }
+}
 
 class BleCommandRunner(private val context: Context) {
 
+    private class CrcMismatchException(message: String) : Exception(message)
+
     companion object {
         private const val DELETE_BATCH_SIZE = 10
+        private const val MAX_CRC_RETRIES = 3
     }
 
     private suspend fun <T> withConnection(
@@ -76,81 +98,62 @@ class BleCommandRunner(private val context: Context) {
         filenames: List<String>,
         store: LocalCsvStore,
         onStatus: (String) -> Unit = {},
-    ): String = withConnection(watchAddress) { client ->
+    ): DownloadFilesResult = withConnection(watchAddress) { client ->
         if (filenames.isEmpty()) throw IllegalArgumentException("No syncable files to download")
         var totalBytes = 0L
+        var downloadedCount = 0
+        val failedFiles = mutableListOf<String>()
+
         for ((idx, filename) in filenames.withIndex()) {
-            onStatus("Downloading (${idx + 1}/${filenames.size}) $filename...")
             val tmpFile = store.getTempFile(filename)
-            if (tmpFile.exists()) tmpFile.delete()
+            var succeeded = false
+            var lastCrcError: String? = null
 
-            val fileBytes = if (filename.endsWith(".bin")) {
-                downloadBinaryFile(client, filename, tmpFile)
-            } else {
-                downloadTextFile(client, filename, tmpFile)
-            }
+            for (attempt in 0..MAX_CRC_RETRIES) {
+                if (tmpFile.exists()) tmpFile.delete()
+                if (attempt == 0) {
+                    onStatus("Downloading (${idx + 1}/${filenames.size}) $filename...")
+                } else {
+                    onStatus("Retry $attempt/$MAX_CRC_RETRIES (${idx + 1}/${filenames.size}) $filename...")
+                }
 
-            if (fileBytes == 0L) {
-                tmpFile.delete()
-            } else {
-                store.commitTempFile(filename)
-                totalBytes += fileBytes
-            }
-        }
-        "Downloaded ${filenames.size} file(s) (${formatBytes(totalBytes)})"
-    }
-
-    private suspend fun downloadTextFile(
-        client: NusBleClient,
-        filename: String,
-        tmpFile: File,
-    ): Long {
-        client.sendCommand("BLE.sendFiles(${jsStringArray(listOf(filename))})")
-        waitForSingleLine(client, timeoutMs = 20_000L) { line ->
-            line == "BLE:STREAM:BEGIN"
-        }
-
-        var fileBytes = 0L
-        BufferedWriter(FileWriter(tmpFile, false)).use { writer ->
-            while (true) {
-                val lineResult = withTimeoutOrNull(15_000L) {
-                    client.incomingLines.receiveCatching()
-                } ?: throw IllegalStateException("Timed out mid-transfer for $filename")
-
-                val rawLine = lineResult.getOrNull()
-                    ?: throw IllegalStateException("Watch disconnected mid-transfer")
-                val line = rawLine.trimStart('>', ' ')
-
-                if (line == "BLE:STREAM:END") break
-                if (line.endsWith("BLE:STREAM:END")) {
-                    val before = line.removeSuffix("BLE:STREAM:END")
-                    if (before.isNotEmpty() && !isConsoleNoise(before)) {
-                        writer.write(before)
-                        writer.write("\n")
-                        fileBytes += before.length + 1
+                try {
+                    val fileBytes = downloadFileWithCrc(client, filename, tmpFile)
+                    if (fileBytes == 0L) {
+                        tmpFile.delete()
+                    } else {
+                        store.commitTempFile(filename)
+                        totalBytes += fileBytes
                     }
+                    downloadedCount++
+                    succeeded = true
                     break
+                } catch (e: CrcMismatchException) {
+                    if (tmpFile.exists()) tmpFile.delete()
+                    lastCrcError = e.message ?: "CRC32 mismatch"
                 }
-                if (line.startsWith("BLE:ERR:")) {
-                    throw IllegalStateException(line)
-                }
-                if (isConsoleNoise(line)) continue
+            }
 
-                writer.write(line)
-                writer.write("\n")
-                fileBytes += line.length + 1
+            if (!succeeded) {
+                failedFiles.add("$filename ($lastCrcError)")
             }
         }
-        return fileBytes
+
+        DownloadFilesResult(
+            totalFiles = filenames.size,
+            downloadedCount = downloadedCount,
+            totalBytes = totalBytes,
+            failedFiles = failedFiles,
+        )
     }
 
-    private suspend fun downloadBinaryFile(
+    private suspend fun downloadFileWithCrc(
         client: NusBleClient,
         filename: String,
         tmpFile: File,
     ): Long {
         val beginMarker = "BLE:STREAM:BEGIN".toByteArray(StandardCharsets.US_ASCII)
-        val endMarker = "BLE:STREAM:END".toByteArray(StandardCharsets.US_ASCII)
+        val endPrefixMarker = "BLE:STREAM:END:".toByteArray(StandardCharsets.US_ASCII)
         val errMarker = "BLE:ERR:".toByteArray(StandardCharsets.US_ASCII)
 
         client.setBinaryMode(true)
@@ -158,7 +161,9 @@ class BleCommandRunner(private val context: Context) {
             client.sendCommand("BLE.sendFiles(${jsStringArray(listOf(filename))})")
             val rawOut = ByteArrayOutputStream()
             var endIdx = -1
-            while (endIdx < 0) {
+            var trailerNewlineIdx = -1
+
+            while (trailerNewlineIdx < 0) {
                 val chunkResult = withTimeoutOrNull(15_000L) {
                     client.incomingBytes.receiveCatching()
                 } ?: throw IllegalStateException("Timed out mid-transfer for $filename")
@@ -174,13 +179,25 @@ class BleCommandRunner(private val context: Context) {
                         .lineSequence().firstOrNull() ?: "BLE:ERR"
                     throw IllegalStateException(msg)
                 }
-                endIdx = indexOfBytes(buf, endMarker)
+
+                if (endIdx < 0) {
+                    endIdx = indexOfBytes(buf, endPrefixMarker)
+                }
+                if (endIdx >= 0) {
+                    val trailerStart = endIdx + endPrefixMarker.size
+                    for (i in trailerStart until buf.size) {
+                        if (buf[i] == '\n'.code.toByte()) {
+                            trailerNewlineIdx = i
+                            break
+                        }
+                    }
+                }
             }
 
             val allBytes = rawOut.toByteArray()
             val beginIdx = indexOfBytes(allBytes, beginMarker)
             if (beginIdx < 0) {
-                throw IllegalStateException("Missing BLE:STREAM:BEGIN for $filename")
+                throw CrcMismatchException("Missing BLE:STREAM:BEGIN")
             }
             var payloadStart = beginIdx + beginMarker.size
             if (payloadStart < allBytes.size && allBytes[payloadStart] == '\r'.code.toByte()) {
@@ -189,9 +206,46 @@ class BleCommandRunner(private val context: Context) {
             if (payloadStart < allBytes.size && allBytes[payloadStart] == '\n'.code.toByte()) {
                 payloadStart++
             }
-            if (endIdx <= payloadStart) return 0L
 
-            val payload = allBytes.copyOfRange(payloadStart, endIdx)
+            val trailerStart = endIdx + endPrefixMarker.size
+            val trailer = String(
+                allBytes,
+                trailerStart,
+                trailerNewlineIdx - trailerStart,
+                StandardCharsets.US_ASCII,
+            ).trim()
+
+            val trailerParts = trailer.split(':')
+            if (trailerParts.size != 2) {
+                throw CrcMismatchException("Malformed CRC trailer '$trailer'")
+            }
+            val expectedCrc = trailerParts[0].toLongOrNull(16)
+                ?: throw CrcMismatchException("Invalid CRC hex '${trailerParts[0]}'")
+            val expectedLen = trailerParts[1].toLongOrNull()
+                ?: throw CrcMismatchException("Invalid byte length '${trailerParts[1]}'")
+
+            val payload = if (endIdx > payloadStart) {
+                allBytes.copyOfRange(payloadStart, endIdx)
+            } else {
+                ByteArray(0)
+            }
+
+            if (payload.size.toLong() != expectedLen) {
+                throw CrcMismatchException(
+                    "Length mismatch: expected $expectedLen B, got ${payload.size} B",
+                )
+            }
+
+            val crc = CRC32()
+            crc.update(payload)
+            val actualCrc = crc.value
+            if (actualCrc != expectedCrc) {
+                throw CrcMismatchException(
+                    String.format("CRC32 mismatch: expected %08x, got %08x", expectedCrc, actualCrc),
+                )
+            }
+
+            if (payload.isEmpty()) return 0L
             tmpFile.writeBytes(payload)
             return payload.size.toLong()
         } finally {
@@ -291,11 +345,5 @@ class BleCommandRunner(private val context: Context) {
         if (line.startsWith("=undefined")) return true
         if (line.startsWith("[bio]") || line.startsWith("[0db]")) return true
         return false
-    }
-
-    private fun formatBytes(bytes: Long): String = when {
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> String.format("%.1f KB", bytes / 1024.0)
-        else -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
     }
 }
