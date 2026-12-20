@@ -126,7 +126,7 @@ object BiometricsParser {
         dateYyyyMmDd: String,
         onRow: (minute: Int, bpm: Float) -> Unit,
     ) {
-        val raw = BinaryFileVerifier.unescape(file.readBytes())
+        val raw = BinaryFileDecoder.unescape(file.readBytes())
         val rowCount = raw.size / HRM_ROW_BYTES
         if (rowCount == 0) return
 
@@ -145,7 +145,7 @@ object BiometricsParser {
         dateYyyyMmDd: String,
         onRow: (minute: Int, totalDiff: Float) -> Unit,
     ) {
-        val raw = BinaryFileVerifier.unescape(file.readBytes())
+        val raw = BinaryFileDecoder.unescape(file.readBytes())
         val rowCount = raw.size / ACCEL_ROW_BYTES
         if (rowCount == 0) return
 

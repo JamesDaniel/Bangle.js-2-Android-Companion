@@ -1,9 +1,8 @@
 package com.banglejs2.biometrics.storage
 
 import android.content.Context
-import com.banglejs2.biometrics.data.BinaryFileVerifier
+import com.banglejs2.biometrics.data.BinaryFileDecoder
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Calendar
@@ -13,8 +12,6 @@ import java.util.TimeZone
 class LocalCsvStore(context: Context) {
 
     private val rootDir: File = File(context.filesDir, "0db").apply { mkdirs() }
-
-    fun getFile(filename: String): File = File(rootDir, filename)
 
     fun getTempFile(filename: String): File = File(rootDir, "$filename.tmp")
 
@@ -26,30 +23,6 @@ class LocalCsvStore(context: Context) {
             tmp.copyTo(dest, overwrite = true)
             tmp.delete()
         }
-    }
-
-    fun getSyncedBytes(filename: String): Long {
-        val file = File(rootDir, filename)
-        return if (file.exists()) file.length() else 0L
-    }
-
-    fun resetFile(filename: String) {
-        val file = File(rootDir, filename)
-        if (file.exists()) file.delete()
-    }
-
-    fun appendBytes(filename: String, bytes: ByteArray) {
-        if (bytes.isEmpty()) return
-        val file = File(rootDir, filename)
-        FileOutputStream(file, true).use { out ->
-            out.write(bytes)
-        }
-    }
-
-    fun listAllFiles(): List<File> {
-        return (rootDir.listFiles() ?: emptyArray())
-            .filter { it.isFile }
-            .sortedBy { it.name }
     }
 
     /**
@@ -86,8 +59,8 @@ class LocalCsvStore(context: Context) {
         for (file in files) {
             val match = BIN_FILE_REGEX.matchEntire(file.name) ?: continue
             val namespace = match.groupValues[3]
-            val cols = BinaryFileVerifier.schemaForNamespace(namespace) ?: continue
-            val raw = BinaryFileVerifier.unescape(file.readBytes())
+            val cols = BinaryFileDecoder.schemaForNamespace(namespace) ?: continue
+            val raw = BinaryFileDecoder.unescape(file.readBytes())
             val rowBytes = TIMESTAMP_BYTES + cols.size * INT16_BYTES
             val rowCount = raw.size / rowBytes
             if (rowCount == 0) continue

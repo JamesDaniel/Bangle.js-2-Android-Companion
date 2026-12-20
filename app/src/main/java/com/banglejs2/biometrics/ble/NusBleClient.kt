@@ -48,14 +48,10 @@ class NusBleClient(private val context: Context) {
     private val writeMutex = Mutex()
     private var writeCompletion: CompletableDeferred<Unit>? = null
     private var connectCompletion: CompletableDeferred<Unit>? = null
-    private var descriptorCompletion: CompletableDeferred<Unit>? = null
 
     private val rxLineBuffer = StringBuilder()
     @Volatile
     private var binaryMode: Boolean = false
-    @Volatile
-    var rxBytesTotal: Long = 0L
-        private set
     val incomingLines = Channel<String>(capacity = Channel.UNLIMITED)
     val incomingBytes = Channel<ByteArray>(capacity = Channel.UNLIMITED)
 
@@ -137,11 +133,9 @@ class NusBleClient(private val context: Context) {
         ) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 connectCompletion?.complete(Unit)
-                descriptorCompletion?.complete(Unit)
             } else {
                 val err = IllegalStateException("CCCD write failed: status=$status")
                 connectCompletion?.completeExceptionally(err)
-                descriptorCompletion?.completeExceptionally(err)
             }
         }
 
@@ -181,7 +175,6 @@ class NusBleClient(private val context: Context) {
     }
 
     private fun handleRxBytes(bytes: ByteArray) {
-        rxBytesTotal += bytes.size
         if (binaryMode) {
             incomingBytes.trySend(bytes.copyOf())
             return

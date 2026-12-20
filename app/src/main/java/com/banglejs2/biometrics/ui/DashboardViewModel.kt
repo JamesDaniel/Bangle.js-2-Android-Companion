@@ -11,9 +11,8 @@ import androidx.lifecycle.viewModelScope
 import com.banglejs2.biometrics.ble.BangleScanner
 import com.banglejs2.biometrics.ble.BleCommandRunner
 import com.banglejs2.biometrics.ble.ScannedWatch
-import com.banglejs2.biometrics.data.BinaryFileVerifier
+import com.banglejs2.biometrics.data.BinaryFileDecoder
 import com.banglejs2.biometrics.data.BiometricsParser
-import com.banglejs2.biometrics.data.CsvToBinConverter
 import com.banglejs2.biometrics.data.DayBiometricsSummary
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import kotlinx.coroutines.Dispatchers
@@ -40,10 +39,6 @@ data class DashboardUiState(
     val bleCommandStatus: String? = null,
     val bleCommandError: String? = null,
     val syncableFiles: List<String> = emptyList(),
-    val isConvertingCsvs: Boolean = false,
-    val conversionProgress: Float = 0f,
-    val conversionStatus: String? = null,
-    val conversionError: String? = null,
 )
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -101,7 +96,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         block: suspend (String) -> String,
     ) {
         val address = _uiState.value.watchAddress ?: return
-        if (_uiState.value.isBleCommandRunning || _uiState.value.isConvertingCsvs) return
+        if (_uiState.value.isBleCommandRunning) return
 
         _uiState.update {
             it.copy(
@@ -194,78 +189,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         bleCommands.stopBio(address)
     }
 
-    fun verifyFiles() {
-        if (_uiState.value.isBleCommandRunning || _uiState.value.isConvertingCsvs) return
-        viewModelScope.launch {
-            val matched = withContext(Dispatchers.IO) {
-                BinaryFileVerifier.verifyAll(store)
-            }
-            _uiState.update {
-                it.copy(
-                    bleCommandStatus = "Verify Files: $matched",
-                    bleCommandError = null,
-                )
-            }
-        }
-    }
-
-    fun convertCsvsToBinAndVerify() {
-        if (_uiState.value.isBleCommandRunning || _uiState.value.isConvertingCsvs) return
-
-        _uiState.update {
-            it.copy(
-                isConvertingCsvs = true,
-                conversionProgress = 0f,
-                conversionStatus = "Scanning local CSV files...",
-                conversionError = null,
-            )
-        }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val result = CsvToBinConverter.convertAndVerifyAll(
-                    store = store,
-                    onProgress = { progress ->
-                        _uiState.update {
-                            it.copy(
-                                conversionProgress = progress.fraction,
-                                conversionStatus = progress.formatStatus(),
-                            )
-                        }
-                    },
-                )
-                val errorText = if (result.failedFiles.isEmpty()) {
-                    null
-                } else {
-                    val preview = result.failedFiles.take(5).joinToString("\n")
-                    val extra = if (result.failedFiles.size > 5) {
-                        "\n...and ${result.failedFiles.size - 5} more"
-                    } else {
-                        ""
-                    }
-                    "Failed (${result.failedCount}):\n$preview$extra"
-                }
-                _uiState.update {
-                    it.copy(
-                        isConvertingCsvs = false,
-                        conversionProgress = 1f,
-                        conversionStatus = result.formatSummary(),
-                        conversionError = errorText,
-                    )
-                }
-                refreshLocalData()
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isConvertingCsvs = false,
-                        conversionStatus = "CSV to BIN conversion failed",
-                        conversionError = e.message ?: "Unknown conversion error",
-                    )
-                }
-            }
-        }
-    }
-
     fun selectDate(dateYyyyMmDd: String) {
         viewModelScope.launch {
             val summary = withContext(Dispatchers.IO) {
@@ -278,7 +201,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun shareCsv(namespace: String, dateYyyyMmDd: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val cols = BinaryFileVerifier.schemaForNamespace(namespace) ?: return@launch
+            val cols = BinaryFileDecoder.schemaForNamespace(namespace) ?: return@launch
             val srcFiles = store.getBinFiles("bio", namespace)
             if (srcFiles.isEmpty()) return@launch
 
@@ -287,7 +210,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             var exportedRows = 0
             exportFile.bufferedWriter().use { writer ->
                 for (src in srcFiles) {
-                    val lines = BinaryFileVerifier.decodeBinToCsvLines(src.readBytes(), cols)
+                    val lines = BinaryFileDecoder.decodeBinToCsvLines(src.readBytes(), cols)
                         ?: continue
                     for (raw in lines) {
                         val commaIdx = raw.indexOf(',')
