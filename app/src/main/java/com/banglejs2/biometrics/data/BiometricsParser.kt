@@ -2,6 +2,8 @@ package com.banglejs2.biometrics.data
 
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.roundToInt
 
 data class MinuteBucket(
@@ -27,10 +29,12 @@ data class DayBiometricsSummary(
 object BiometricsParser {
 
     private const val STILL_DIFF_THRESHOLD = 0.25f
+    private const val HRM_ROW_BYTES = 8 + 2 * 2
+    private const val ACCEL_ROW_BYTES = 8 + 6 * 2
 
     fun loadDay(store: LocalCsvStore, dateYyyyMmDd: String): DayBiometricsSummary {
-        val hrmFiles = store.getCsvFiles("bio", "hrm")
-        val accelFiles = store.getCsvFiles("bio", "accel")
+        val hrmFiles = store.getBinFiles("bio", "hrm")
+        val accelFiles = store.getBinFiles("bio", "accel")
 
         val bpmSums = FloatArray(1440)
         val bpmCounts = IntArray(1440)
@@ -122,15 +126,17 @@ object BiometricsParser {
         dateYyyyMmDd: String,
         onRow: (minute: Int, bpm: Float) -> Unit,
     ) {
-        file.bufferedReader().useLines { lines ->
-            lines.forEach { line ->
-                if (line.startsWith("#")) return@forEach
-                val parts = line.split(',')
-                if (parts.size < 2) return@forEach
-                val minute = parseMinuteOfDayForDate(parts[0], dateYyyyMmDd) ?: return@forEach
-                val bpm = parts[1].toFloatOrNull() ?: return@forEach
-                if (bpm > 0f) onRow(minute, bpm)
-            }
+        val raw = BinaryFileVerifier.unescape(file.readBytes())
+        val rowCount = raw.size / HRM_ROW_BYTES
+        if (rowCount == 0) return
+
+        val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(rowCount) {
+            val tsMs = buf.long
+            val bpm = buf.short.toInt()
+            buf.short // confidence
+            val minute = parseMinuteOfDayForDate(tsMs, dateYyyyMmDd) ?: return@repeat
+            if (bpm > 0) onRow(minute, bpm.toFloat())
         }
     }
 
@@ -139,22 +145,25 @@ object BiometricsParser {
         dateYyyyMmDd: String,
         onRow: (minute: Int, totalDiff: Float) -> Unit,
     ) {
-        file.bufferedReader().useLines { lines ->
-            lines.forEach { line ->
-                if (line.startsWith("#")) return@forEach
-                val parts = line.split(',')
-                if (parts.size < 7) return@forEach
-                val minute = parseMinuteOfDayForDate(parts[0], dateYyyyMmDd) ?: return@forEach
-                val dx = parts[4].toFloatOrNull() ?: return@forEach
-                val dy = parts[5].toFloatOrNull() ?: return@forEach
-                val dz = parts[6].toFloatOrNull() ?: return@forEach
-                onRow(minute, dx + dy + dz)
-            }
+        val raw = BinaryFileVerifier.unescape(file.readBytes())
+        val rowCount = raw.size / ACCEL_ROW_BYTES
+        if (rowCount == 0) return
+
+        val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(rowCount) {
+            val tsMs = buf.long
+            buf.short // meanX
+            buf.short // meanY
+            buf.short // meanZ
+            val dx = buf.short / 1000f
+            val dy = buf.short / 1000f
+            val dz = buf.short / 1000f
+            val minute = parseMinuteOfDayForDate(tsMs, dateYyyyMmDd) ?: return@repeat
+            onRow(minute, dx + dy + dz)
         }
     }
 
-    private fun parseMinuteOfDayForDate(epochMsStr: String, dateYyyyMmDd: String): Int? {
-        val tsMs = epochMsStr.trim().toLongOrNull() ?: return null
+    private fun parseMinuteOfDayForDate(tsMs: Long, dateYyyyMmDd: String): Int? {
         if (tsMs < 0L) return null
         if (LocalCsvStore.utcDateOf(tsMs) != dateYyyyMmDd) return null
         return ((tsMs / 60_000L) % 1440L).toInt()

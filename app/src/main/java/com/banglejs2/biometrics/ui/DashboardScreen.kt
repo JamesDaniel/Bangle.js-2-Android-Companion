@@ -151,7 +151,7 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
 
             // 1b. BLE Controls Card
             val bleButtonsEnabled =
-                state.watchAddress != null && !state.isBleCommandRunning
+                state.watchAddress != null && !state.isBleCommandRunning && !state.isConvertingCsvs
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -244,11 +244,41 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
                     }
 
                     OutlinedButton(
-                        enabled = !state.isBleCommandRunning,
+                        enabled = !state.isBleCommandRunning && !state.isConvertingCsvs,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { viewModel.verifyFiles() },
                     ) {
                         Text("Verify Files")
+                    }
+
+                    OutlinedButton(
+                        enabled = !state.isBleCommandRunning && !state.isConvertingCsvs,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { viewModel.convertCsvsToBinAndVerify() },
+                    ) {
+                        Text("Convert CSVs to BIN & Verify")
+                    }
+
+                    if (state.isConvertingCsvs) {
+                        LinearProgressIndicator(
+                            progress = { state.conversionProgress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    state.conversionStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    state.conversionError?.let { err ->
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
 
                     if (state.isBleCommandRunning) {

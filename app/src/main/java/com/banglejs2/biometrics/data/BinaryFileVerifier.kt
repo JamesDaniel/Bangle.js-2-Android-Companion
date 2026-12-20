@@ -19,7 +19,7 @@ object BinaryFileVerifier {
         DECIMAL3,
     }
 
-    private data class ParsedFile(
+    data class ParsedFile(
         val file: File,
         val seqMs: Long,
         val appId: String,
@@ -28,6 +28,8 @@ object BinaryFileVerifier {
     )
 
     private const val ESCAPE_BYTE = 0xFE
+    private const val FORBIDDEN_BYTE = 0xFF
+    private const val ESCAPED_ESCAPE = 0x00
     private const val ESCAPED_FORBIDDEN = 0x01
     private const val TIMESTAMP_BYTES = 8
     private const val INT16_BYTES = 2
@@ -41,6 +43,73 @@ object BinaryFileVerifier {
         "hrm" to listOf(ColType.INT, ColType.INT),
         "accel" to List(6) { ColType.DECIMAL3 },
     )
+
+    fun schemaForNamespace(namespace: String): List<ColType>? = NAMESPACE_SCHEMAS[namespace]
+
+    fun parseFilename(file: File): ParsedFile? {
+        val match = FILE_REGEX.matchEntire(file.name) ?: return null
+        val seqMs = match.groupValues[1].toLongOrNull(36) ?: return null
+        return ParsedFile(
+            file = file,
+            seqMs = seqMs,
+            appId = match.groupValues[2],
+            namespace = match.groupValues[3],
+            format = match.groupValues[4],
+        )
+    }
+
+    /**
+     * Escapes a raw byte stream for `StorageFile`-safe `.bin` storage
+     * (`0xFE` -> `0xFE 0x00`, `0xFF` -> `0xFE 0x01`).
+     */
+    fun escape(input: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(input.size)
+        for (rawByte in input) {
+            val b = rawByte.toInt() and 0xFF
+            when (b) {
+                ESCAPE_BYTE -> {
+                    out.write(ESCAPE_BYTE)
+                    out.write(ESCAPED_ESCAPE)
+                }
+                FORBIDDEN_BYTE -> {
+                    out.write(ESCAPE_BYTE)
+                    out.write(ESCAPED_FORBIDDEN)
+                }
+                else -> out.write(b)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Encodes CSV lines (`timestampMs,v0,v1,...`) into a `StorageFile`-safe `.bin` byte array.
+     * Returns `null` if there are no valid rows or any row cannot be parsed for `cols`.
+     */
+    fun encodeCsvLinesToBin(csvLines: List<String>, cols: List<ColType>): ByteArray? {
+        if (csvLines.isEmpty()) return null
+        val rowBytes = TIMESTAMP_BYTES + cols.size * INT16_BYTES
+        val raw = ByteArray(csvLines.size * rowBytes)
+        val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        val expectedParts = cols.size + 1
+
+        for (line in csvLines) {
+            val parts = line.split(',')
+            if (parts.size != expectedParts) return null
+            val tsMs = parts[0].trim().toLongOrNull() ?: return null
+            buf.putLong(tsMs)
+
+            for (colIdx in cols.indices) {
+                val value = parts[colIdx + 1].trim().toDoubleOrNull() ?: return null
+                val encoded = when (cols[colIdx]) {
+                    ColType.INT -> value.roundToInt().coerceIn(INT16_MIN, INT16_MAX)
+                    ColType.DECIMAL3 -> (value * 1000.0).roundToInt().coerceIn(INT16_MIN, INT16_MAX)
+                }
+                buf.putShort(encoded.toShort())
+            }
+        }
+
+        return escape(raw)
+    }
 
     /**
      * Verifies all downloaded `.bin` files against their closest-in-time matching `.csv` files.
@@ -118,7 +187,12 @@ object BinaryFileVerifier {
         return lines
     }
 
-    private fun verifyPair(binFile: File, csvFile: File, cols: List<ColType>): Boolean {
+    fun verifyPair(
+        binFile: File,
+        csvFile: File,
+        cols: List<ColType>,
+        maxTimestampDiffMs: Long? = null,
+    ): Boolean {
         val binCsvLines = decodeBinToCsvLines(binFile.readBytes(), cols) ?: return false
         val csvLines = csvFile.readLines().filter { it.isNotBlank() }
 
@@ -130,10 +204,16 @@ object BinaryFileVerifier {
             val expectedParts = cols.size + 1
             if (binParts.size != expectedParts || csvParts.size != expectedParts) return false
 
-            // Compare all value columns (skip index 0 which is the UTC ms timestamp).
+            if (maxTimestampDiffMs != null) {
+                val binTs = binParts[0].trim().toLongOrNull() ?: return false
+                val csvTs = csvParts[0].trim().toLongOrNull() ?: return false
+                if (abs(binTs - csvTs) > maxTimestampDiffMs) return false
+            }
+
+            // Compare all value columns.
             for (colIdx in cols.indices) {
-                val binVal = binParts[colIdx + 1].toDoubleOrNull() ?: return false
-                val csvVal = csvParts[colIdx + 1].toDoubleOrNull() ?: return false
+                val binVal = binParts[colIdx + 1].trim().toDoubleOrNull() ?: return false
+                val csvVal = csvParts[colIdx + 1].trim().toDoubleOrNull() ?: return false
 
                 when (cols[colIdx]) {
                     ColType.INT -> {
@@ -148,17 +228,5 @@ object BinaryFileVerifier {
             }
         }
         return true
-    }
-
-    private fun parseFilename(file: File): ParsedFile? {
-        val match = FILE_REGEX.matchEntire(file.name) ?: return null
-        val seqMs = match.groupValues[1].toLongOrNull(36) ?: return null
-        return ParsedFile(
-            file = file,
-            seqMs = seqMs,
-            appId = match.groupValues[2],
-            namespace = match.groupValues[3],
-            format = match.groupValues[4],
-        )
     }
 }

@@ -1,8 +1,11 @@
 package com.banglejs2.biometrics.storage
 
 import android.content.Context
+import com.banglejs2.biometrics.data.BinaryFileVerifier
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -10,6 +13,8 @@ import java.util.TimeZone
 class LocalCsvStore(context: Context) {
 
     private val rootDir: File = File(context.filesDir, "0db").apply { mkdirs() }
+
+    fun getFile(filename: String): File = File(rootDir, filename)
 
     fun getTempFile(filename: String): File = File(rootDir, "$filename.tmp")
 
@@ -48,14 +53,14 @@ class LocalCsvStore(context: Context) {
     }
 
     /**
-     * Lists all synced 0db CSV files on disk for `(appId, namespace)`, sorted oldest-first.
+     * Lists all synced 0db `.bin` files on disk for `(appId, namespace)`, sorted oldest-first.
      */
-    fun getCsvFiles(appId: String, namespace: String): List<File> {
+    fun getBinFiles(appId: String, namespace: String): List<File> {
         return (rootDir.listFiles() ?: emptyArray())
             .asSequence()
             .filter { file ->
                 if (!file.isFile) return@filter false
-                val match = FILE_REGEX.matchEntire(file.name) ?: return@filter false
+                val match = BIN_FILE_REGEX.matchEntire(file.name) ?: return@filter false
                 match.groupValues[2] == appId && match.groupValues[3] == namespace
             }
             .sortedBy { it.name }
@@ -67,27 +72,31 @@ class LocalCsvStore(context: Context) {
     }
 
     /**
-     * Lists all distinct UTC YYYYMMDD dates available on disk for the given appId (e.g. "bio"),
-     * sorted newest first.
+     * Lists all distinct UTC YYYYMMDD dates available on disk from `.bin` files for the given
+     * appId (e.g. "bio"), sorted newest first.
      */
     fun getAvailableDates(appId: String = "bio"): List<String> {
         val dates = HashSet<String>()
         val files = (rootDir.listFiles() ?: emptyArray()).filter { file ->
             if (!file.isFile) return@filter false
-            val match = FILE_REGEX.matchEntire(file.name) ?: return@filter false
+            val match = BIN_FILE_REGEX.matchEntire(file.name) ?: return@filter false
             match.groupValues[2] == appId
         }
 
         for (file in files) {
-            file.bufferedReader().useLines { lines ->
-                lines.forEach { raw ->
-                    val commaIdx = raw.indexOf(',')
-                    if (commaIdx > 0) {
-                        val tsMs = raw.substring(0, commaIdx).trim().toLongOrNull()
-                        if (tsMs != null && tsMs >= 0L) {
-                            dates.add(utcDateOf(tsMs))
-                        }
-                    }
+            val match = BIN_FILE_REGEX.matchEntire(file.name) ?: continue
+            val namespace = match.groupValues[3]
+            val cols = BinaryFileVerifier.schemaForNamespace(namespace) ?: continue
+            val raw = BinaryFileVerifier.unescape(file.readBytes())
+            val rowBytes = TIMESTAMP_BYTES + cols.size * INT16_BYTES
+            val rowCount = raw.size / rowBytes
+            if (rowCount == 0) continue
+
+            val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(rowCount) { rowIdx ->
+                val tsMs = buf.getLong(rowIdx * rowBytes)
+                if (tsMs >= 0L) {
+                    dates.add(utcDateOf(tsMs))
                 }
             }
         }
@@ -97,12 +106,14 @@ class LocalCsvStore(context: Context) {
 
     fun getTotalStoredBytes(): Long {
         return (rootDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.endsWith(".csv") }
+            .filter { it.isFile && it.name.endsWith(".bin") }
             .sumOf { it.length() }
     }
 
     companion object {
-        private val FILE_REGEX = Regex("""^0db\.([0-9a-z]{8})\.([^.]+)\.([^.]+)\.csv$""")
+        private val BIN_FILE_REGEX = Regex("""^0db\.([0-9a-z]{8})\.([^.]+)\.([^.]+)\.bin$""")
+        private const val TIMESTAMP_BYTES = 8
+        private const val INT16_BYTES = 2
         private val UTC_TZ = TimeZone.getTimeZone("UTC")
 
         fun utcDateOf(timestampMs: Long): String {
