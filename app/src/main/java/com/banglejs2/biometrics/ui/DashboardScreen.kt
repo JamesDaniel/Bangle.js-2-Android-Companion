@@ -243,6 +243,14 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
                         }
                     }
 
+                    OutlinedButton(
+                        enabled = !state.isBleCommandRunning,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { viewModel.verifyFiles() },
+                    ) {
+                        Text("Verify Files")
+                    }
+
                     if (state.isBleCommandRunning) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }

@@ -52,9 +52,24 @@ class NusBleClient(private val context: Context) {
 
     private val rxLineBuffer = StringBuilder()
     @Volatile
+    private var binaryMode: Boolean = false
+    @Volatile
     var rxBytesTotal: Long = 0L
         private set
     val incomingLines = Channel<String>(capacity = Channel.UNLIMITED)
+    val incomingBytes = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+
+    fun setBinaryMode(enabled: Boolean) {
+        synchronized(rxLineBuffer) {
+            binaryMode = enabled
+            rxLineBuffer.setLength(0)
+        }
+        if (enabled) {
+            while (incomingBytes.tryReceive().isSuccess) {
+                // drain stale chunks
+            }
+        }
+    }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -72,6 +87,7 @@ class NusBleClient(private val context: Context) {
                     IllegalStateException("Disconnected from watch"),
                 )
                 incomingLines.close()
+                incomingBytes.close()
             }
         }
 
@@ -166,6 +182,10 @@ class NusBleClient(private val context: Context) {
 
     private fun handleRxBytes(bytes: ByteArray) {
         rxBytesTotal += bytes.size
+        if (binaryMode) {
+            incomingBytes.trySend(bytes.copyOf())
+            return
+        }
         val text = String(bytes, StandardCharsets.UTF_8)
         synchronized(rxLineBuffer) {
             rxLineBuffer.append(text)
@@ -254,5 +274,6 @@ class NusBleClient(private val context: Context) {
         txChar = null
         rxChar = null
         incomingLines.close()
+        incomingBytes.close()
     }
 }

@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.banglejs2.biometrics.ble.BangleScanner
 import com.banglejs2.biometrics.ble.BleCommandRunner
 import com.banglejs2.biometrics.ble.ScannedWatch
+import com.banglejs2.biometrics.data.BinaryFileVerifier
 import com.banglejs2.biometrics.data.BiometricsParser
 import com.banglejs2.biometrics.data.DayBiometricsSummary
 import com.banglejs2.biometrics.storage.LocalCsvStore
@@ -186,6 +187,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun bleStopBio() = runBleCommand("BLE.stopBio()") { address ->
         bleCommands.stopBio(address)
+    }
+
+    fun verifyFiles() {
+        viewModelScope.launch {
+            val matched = withContext(Dispatchers.IO) {
+                BinaryFileVerifier.verifyAll(store)
+            }
+            _uiState.update {
+                it.copy(
+                    bleCommandStatus = "Verify Files: $matched",
+                    bleCommandError = null,
+                )
+            }
+        }
     }
 
     fun selectDate(dateYyyyMmDd: String) {

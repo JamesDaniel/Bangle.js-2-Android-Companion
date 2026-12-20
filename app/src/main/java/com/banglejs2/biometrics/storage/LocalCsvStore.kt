@@ -41,6 +41,12 @@ class LocalCsvStore(context: Context) {
         }
     }
 
+    fun listAllFiles(): List<File> {
+        return (rootDir.listFiles() ?: emptyArray())
+            .filter { it.isFile }
+            .sortedBy { it.name }
+    }
+
     /**
      * Lists all synced 0db CSV files on disk for `(appId, namespace)`, sorted oldest-first.
      */

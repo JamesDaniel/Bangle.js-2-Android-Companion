@@ -4,7 +4,10 @@ import android.content.Context
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedWriter
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileWriter
+import java.nio.charset.StandardCharsets
 
 class BleCommandRunner(private val context: Context) {
 
@@ -81,41 +84,10 @@ class BleCommandRunner(private val context: Context) {
             val tmpFile = store.getTempFile(filename)
             if (tmpFile.exists()) tmpFile.delete()
 
-            client.sendCommand("BLE.sendFiles(${jsStringArray(listOf(filename))})")
-            waitForSingleLine(client, timeoutMs = 20_000L) { line ->
-                line == "BLE:STREAM:BEGIN"
-            }
-
-            var fileBytes = 0L
-            BufferedWriter(FileWriter(tmpFile, false)).use { writer ->
-                while (true) {
-                    val lineResult = withTimeoutOrNull(15_000L) {
-                        client.incomingLines.receiveCatching()
-                    } ?: throw IllegalStateException("Timed out mid-transfer for $filename")
-
-                    val rawLine = lineResult.getOrNull()
-                        ?: throw IllegalStateException("Watch disconnected mid-transfer")
-                    val line = rawLine.trimStart('>', ' ')
-
-                    if (line == "BLE:STREAM:END") break
-                    if (line.endsWith("BLE:STREAM:END")) {
-                        val before = line.removeSuffix("BLE:STREAM:END")
-                        if (before.isNotEmpty() && !isConsoleNoise(before)) {
-                            writer.write(before)
-                            writer.write("\n")
-                            fileBytes += before.length + 1
-                        }
-                        break
-                    }
-                    if (line.startsWith("BLE:ERR:")) {
-                        throw IllegalStateException(line)
-                    }
-                    if (isConsoleNoise(line)) continue
-
-                    writer.write(line)
-                    writer.write("\n")
-                    fileBytes += line.length + 1
-                }
+            val fileBytes = if (filename.endsWith(".bin")) {
+                downloadBinaryFile(client, filename, tmpFile)
+            } else {
+                downloadTextFile(client, filename, tmpFile)
             }
 
             if (fileBytes == 0L) {
@@ -126,6 +98,117 @@ class BleCommandRunner(private val context: Context) {
             }
         }
         "Downloaded ${filenames.size} file(s) (${formatBytes(totalBytes)})"
+    }
+
+    private suspend fun downloadTextFile(
+        client: NusBleClient,
+        filename: String,
+        tmpFile: File,
+    ): Long {
+        client.sendCommand("BLE.sendFiles(${jsStringArray(listOf(filename))})")
+        waitForSingleLine(client, timeoutMs = 20_000L) { line ->
+            line == "BLE:STREAM:BEGIN"
+        }
+
+        var fileBytes = 0L
+        BufferedWriter(FileWriter(tmpFile, false)).use { writer ->
+            while (true) {
+                val lineResult = withTimeoutOrNull(15_000L) {
+                    client.incomingLines.receiveCatching()
+                } ?: throw IllegalStateException("Timed out mid-transfer for $filename")
+
+                val rawLine = lineResult.getOrNull()
+                    ?: throw IllegalStateException("Watch disconnected mid-transfer")
+                val line = rawLine.trimStart('>', ' ')
+
+                if (line == "BLE:STREAM:END") break
+                if (line.endsWith("BLE:STREAM:END")) {
+                    val before = line.removeSuffix("BLE:STREAM:END")
+                    if (before.isNotEmpty() && !isConsoleNoise(before)) {
+                        writer.write(before)
+                        writer.write("\n")
+                        fileBytes += before.length + 1
+                    }
+                    break
+                }
+                if (line.startsWith("BLE:ERR:")) {
+                    throw IllegalStateException(line)
+                }
+                if (isConsoleNoise(line)) continue
+
+                writer.write(line)
+                writer.write("\n")
+                fileBytes += line.length + 1
+            }
+        }
+        return fileBytes
+    }
+
+    private suspend fun downloadBinaryFile(
+        client: NusBleClient,
+        filename: String,
+        tmpFile: File,
+    ): Long {
+        val beginMarker = "BLE:STREAM:BEGIN".toByteArray(StandardCharsets.US_ASCII)
+        val endMarker = "BLE:STREAM:END".toByteArray(StandardCharsets.US_ASCII)
+        val errMarker = "BLE:ERR:".toByteArray(StandardCharsets.US_ASCII)
+
+        client.setBinaryMode(true)
+        try {
+            client.sendCommand("BLE.sendFiles(${jsStringArray(listOf(filename))})")
+            val rawOut = ByteArrayOutputStream()
+            var endIdx = -1
+            while (endIdx < 0) {
+                val chunkResult = withTimeoutOrNull(15_000L) {
+                    client.incomingBytes.receiveCatching()
+                } ?: throw IllegalStateException("Timed out mid-transfer for $filename")
+
+                val chunk = chunkResult.getOrNull()
+                    ?: throw IllegalStateException("Watch disconnected mid-transfer")
+                rawOut.write(chunk)
+
+                val buf = rawOut.toByteArray()
+                val errIdx = indexOfBytes(buf, errMarker)
+                if (errIdx >= 0) {
+                    val msg = String(buf, errIdx, buf.size - errIdx, StandardCharsets.US_ASCII)
+                        .lineSequence().firstOrNull() ?: "BLE:ERR"
+                    throw IllegalStateException(msg)
+                }
+                endIdx = indexOfBytes(buf, endMarker)
+            }
+
+            val allBytes = rawOut.toByteArray()
+            val beginIdx = indexOfBytes(allBytes, beginMarker)
+            if (beginIdx < 0) {
+                throw IllegalStateException("Missing BLE:STREAM:BEGIN for $filename")
+            }
+            var payloadStart = beginIdx + beginMarker.size
+            if (payloadStart < allBytes.size && allBytes[payloadStart] == '\r'.code.toByte()) {
+                payloadStart++
+            }
+            if (payloadStart < allBytes.size && allBytes[payloadStart] == '\n'.code.toByte()) {
+                payloadStart++
+            }
+            if (endIdx <= payloadStart) return 0L
+
+            val payload = allBytes.copyOfRange(payloadStart, endIdx)
+            tmpFile.writeBytes(payload)
+            return payload.size.toLong()
+        } finally {
+            client.setBinaryMode(false)
+        }
+    }
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+        if (needle.isEmpty() || haystack.size < needle.size) return -1
+        val limit = haystack.size - needle.size
+        outer@ for (i in 0..limit) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
     }
 
     suspend fun deleteFiles(
