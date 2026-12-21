@@ -6,7 +6,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.util.zip.CRC32
+// import java.util.zip.CRC32
 
 data class DownloadFilesResult(
     val totalFiles: Int,
@@ -215,14 +215,16 @@ class BleCommandRunner(private val context: Context) {
                 StandardCharsets.US_ASCII,
             ).trim()
 
-            val trailerParts = trailer.split(':')
-            if (trailerParts.size != 2) {
-                throw CrcMismatchException("Malformed CRC trailer '$trailer'")
-            }
-            val expectedCrc = trailerParts[0].toLongOrNull(16)
-                ?: throw CrcMismatchException("Invalid CRC hex '${trailerParts[0]}'")
-            val expectedLen = trailerParts[1].toLongOrNull()
-                ?: throw CrcMismatchException("Invalid byte length '${trailerParts[1]}'")
+            // val trailerParts = trailer.split(':')
+            // if (trailerParts.size != 2) {
+            //     throw CrcMismatchException("Malformed CRC trailer '$trailer'")
+            // }
+            // val expectedCrc = trailerParts[0].toLongOrNull(16)
+            //     ?: throw CrcMismatchException("Invalid CRC hex '${trailerParts[0]}'")
+            // val expectedLen = trailerParts[1].toLongOrNull()
+            //     ?: throw CrcMismatchException("Invalid byte length '${trailerParts[1]}'")
+            val expectedLen = trailer.toLongOrNull()
+                ?: throw CrcMismatchException("Invalid byte length '$trailer'")
 
             val payload = if (endIdx > payloadStart) {
                 allBytes.copyOfRange(payloadStart, endIdx)
@@ -236,14 +238,14 @@ class BleCommandRunner(private val context: Context) {
                 )
             }
 
-            val crc = CRC32()
-            crc.update(payload)
-            val actualCrc = crc.value
-            if (actualCrc != expectedCrc) {
-                throw CrcMismatchException(
-                    String.format("CRC32 mismatch: expected %08x, got %08x", expectedCrc, actualCrc),
-                )
-            }
+            // val crc = CRC32()
+            // crc.update(payload)
+            // val actualCrc = crc.value
+            // if (actualCrc != expectedCrc) {
+            //     throw CrcMismatchException(
+            //         String.format("CRC32 mismatch: expected %08x, got %08x", expectedCrc, actualCrc),
+            //     )
+            // }
 
             if (payload.isEmpty()) return 0L
             tmpFile.writeBytes(payload)
