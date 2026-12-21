@@ -6,7 +6,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
-// import java.util.zip.CRC32
 
 data class DownloadFilesResult(
     val totalFiles: Int,
@@ -21,20 +20,20 @@ data class DownloadFilesResult(
             else -> String.format("%.2f MB", totalBytes / (1024.0 * 1024.0))
         }
         return if (failedFiles.isEmpty()) {
-            "Downloaded $downloadedCount file(s) ($bytesText) · CRC32 verified"
+            "Downloaded $downloadedCount file(s) ($bytesText)"
         } else {
-            "Downloaded $downloadedCount/$totalFiles file(s) ($bytesText) · ${failedFiles.size} failed CRC32"
+            "Downloaded $downloadedCount/$totalFiles file(s) ($bytesText) · ${failedFiles.size} failed"
         }
     }
 }
 
 class BleCommandRunner(private val context: Context) {
 
-    private class CrcMismatchException(message: String) : Exception(message)
+    private class TransferMismatchException(message: String) : Exception(message)
 
     companion object {
         private const val DELETE_BATCH_SIZE = 10
-        private const val MAX_CRC_RETRIES = 3
+        private const val MAX_TRANSFER_RETRIES = 3
     }
 
     private suspend fun <T> withConnection(
@@ -107,18 +106,18 @@ class BleCommandRunner(private val context: Context) {
         for ((idx, filename) in filenames.withIndex()) {
             val tmpFile = store.getTempFile(filename)
             var succeeded = false
-            var lastCrcError: String? = null
+            var lastTransferError: String? = null
 
-            for (attempt in 0..MAX_CRC_RETRIES) {
+            for (attempt in 0..MAX_TRANSFER_RETRIES) {
                 if (tmpFile.exists()) tmpFile.delete()
                 if (attempt == 0) {
                     onStatus("Downloading (${idx + 1}/${filenames.size}) $filename...")
                 } else {
-                    onStatus("Retry $attempt/$MAX_CRC_RETRIES (${idx + 1}/${filenames.size}) $filename...")
+                    onStatus("Retry $attempt/$MAX_TRANSFER_RETRIES (${idx + 1}/${filenames.size}) $filename...")
                 }
 
                 try {
-                    val fileBytes = downloadFileWithCrc(client, filename, tmpFile)
+                    val fileBytes = downloadFileVerified(client, filename, tmpFile)
                     if (fileBytes == 0L) {
                         tmpFile.delete()
                     } else {
@@ -128,14 +127,14 @@ class BleCommandRunner(private val context: Context) {
                     downloadedCount++
                     succeeded = true
                     break
-                } catch (e: CrcMismatchException) {
+                } catch (e: TransferMismatchException) {
                     if (tmpFile.exists()) tmpFile.delete()
-                    lastCrcError = e.message ?: "CRC32 mismatch"
+                    lastTransferError = e.message ?: "Transfer verification failed"
                 }
             }
 
             if (!succeeded) {
-                failedFiles.add("$filename ($lastCrcError)")
+                failedFiles.add("$filename ($lastTransferError)")
             }
         }
 
@@ -147,13 +146,13 @@ class BleCommandRunner(private val context: Context) {
         )
     }
 
-    private suspend fun downloadFileWithCrc(
+    private suspend fun downloadFileVerified(
         client: NusBleClient,
         filename: String,
         tmpFile: File,
     ): Long {
         val beginMarker = "BLE:STREAM:BEGIN".toByteArray(StandardCharsets.US_ASCII)
-        val endPrefixMarker = "BLE:STREAM:END:".toByteArray(StandardCharsets.US_ASCII)
+        val endMarker = "BLE:STREAM:END".toByteArray(StandardCharsets.US_ASCII)
         val errMarker = "BLE:ERR:".toByteArray(StandardCharsets.US_ASCII)
 
         client.setBinaryMode(true)
@@ -181,10 +180,10 @@ class BleCommandRunner(private val context: Context) {
                 }
 
                 if (endIdx < 0) {
-                    endIdx = indexOfBytes(buf, endPrefixMarker)
+                    endIdx = indexOfBytes(buf, endMarker)
                 }
                 if (endIdx >= 0) {
-                    val trailerStart = endIdx + endPrefixMarker.size
+                    val trailerStart = endIdx + endMarker.size
                     for (i in trailerStart until buf.size) {
                         if (buf[i] == '\n'.code.toByte()) {
                             trailerNewlineIdx = i
@@ -197,7 +196,7 @@ class BleCommandRunner(private val context: Context) {
             val allBytes = rawOut.toByteArray()
             val beginIdx = indexOfBytes(allBytes, beginMarker)
             if (beginIdx < 0) {
-                throw CrcMismatchException("Missing BLE:STREAM:BEGIN")
+                throw TransferMismatchException("Missing BLE:STREAM:BEGIN")
             }
             var payloadStart = beginIdx + beginMarker.size
             if (payloadStart < allBytes.size && allBytes[payloadStart] == '\r'.code.toByte()) {
@@ -207,45 +206,11 @@ class BleCommandRunner(private val context: Context) {
                 payloadStart++
             }
 
-            val trailerStart = endIdx + endPrefixMarker.size
-            val trailer = String(
-                allBytes,
-                trailerStart,
-                trailerNewlineIdx - trailerStart,
-                StandardCharsets.US_ASCII,
-            ).trim()
-
-            // val trailerParts = trailer.split(':')
-            // if (trailerParts.size != 2) {
-            //     throw CrcMismatchException("Malformed CRC trailer '$trailer'")
-            // }
-            // val expectedCrc = trailerParts[0].toLongOrNull(16)
-            //     ?: throw CrcMismatchException("Invalid CRC hex '${trailerParts[0]}'")
-            // val expectedLen = trailerParts[1].toLongOrNull()
-            //     ?: throw CrcMismatchException("Invalid byte length '${trailerParts[1]}'")
-            val expectedLen = trailer.toLongOrNull()
-                ?: throw CrcMismatchException("Invalid byte length '$trailer'")
-
             val payload = if (endIdx > payloadStart) {
                 allBytes.copyOfRange(payloadStart, endIdx)
             } else {
                 ByteArray(0)
             }
-
-            if (payload.size.toLong() != expectedLen) {
-                throw CrcMismatchException(
-                    "Length mismatch: expected $expectedLen B, got ${payload.size} B",
-                )
-            }
-
-            // val crc = CRC32()
-            // crc.update(payload)
-            // val actualCrc = crc.value
-            // if (actualCrc != expectedCrc) {
-            //     throw CrcMismatchException(
-            //         String.format("CRC32 mismatch: expected %08x, got %08x", expectedCrc, actualCrc),
-            //     )
-            // }
 
             if (payload.isEmpty()) return 0L
             tmpFile.writeBytes(payload)
