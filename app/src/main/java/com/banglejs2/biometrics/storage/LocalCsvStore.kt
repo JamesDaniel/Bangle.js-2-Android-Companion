@@ -3,8 +3,6 @@ package com.banglejs2.biometrics.storage
 import android.content.Context
 import com.banglejs2.biometrics.data.BinaryFileDecoder
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -23,6 +21,23 @@ class LocalCsvStore(context: Context) {
             tmp.copyTo(dest, overwrite = true)
             tmp.delete()
         }
+    }
+
+    /**
+     * Lists all synced 0db `.bin` files on disk for `appId` along with their namespace,
+     * sorted oldest-first.
+     */
+    fun getAllBinFiles(appId: String = "bio"): List<Pair<File, String>> {
+        return (rootDir.listFiles() ?: emptyArray())
+            .asSequence()
+            .mapNotNull { file ->
+                if (!file.isFile) return@mapNotNull null
+                val match = BIN_FILE_REGEX.matchEntire(file.name) ?: return@mapNotNull null
+                if (match.groupValues[2] != appId) return@mapNotNull null
+                file to match.groupValues[3]
+            }
+            .sortedBy { it.first.name }
+            .toList()
     }
 
     /**
@@ -50,24 +65,8 @@ class LocalCsvStore(context: Context) {
      */
     fun getAvailableDates(appId: String = "bio"): List<String> {
         val dates = HashSet<String>()
-        val files = (rootDir.listFiles() ?: emptyArray()).filter { file ->
-            if (!file.isFile) return@filter false
-            val match = BIN_FILE_REGEX.matchEntire(file.name) ?: return@filter false
-            match.groupValues[2] == appId
-        }
-
-        for (file in files) {
-            val match = BIN_FILE_REGEX.matchEntire(file.name) ?: continue
-            val namespace = match.groupValues[3]
-            val cols = BinaryFileDecoder.schemaForNamespace(namespace) ?: continue
-            val raw = BinaryFileDecoder.unescape(file.readBytes())
-            val rowBytes = TIMESTAMP_BYTES + cols.size * INT16_BYTES
-            val rowCount = raw.size / rowBytes
-            if (rowCount == 0) continue
-
-            val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
-            repeat(rowCount) { rowIdx ->
-                val tsMs = buf.getLong(rowIdx * rowBytes)
+        for ((file, namespace) in getAllBinFiles(appId)) {
+            BinaryFileDecoder.forEachRow(file.readBytes(), namespace) { tsMs, _ ->
                 if (tsMs >= 0L) {
                     dates.add(utcDateOf(tsMs))
                 }
@@ -85,8 +84,6 @@ class LocalCsvStore(context: Context) {
 
     companion object {
         private val BIN_FILE_REGEX = Regex("""^0db\.([0-9a-z]{8})\.([^.]+)\.([^.]+)\.bin$""")
-        private const val TIMESTAMP_BYTES = 8
-        private const val INT16_BYTES = 2
         private val UTC_TZ = TimeZone.getTimeZone("UTC")
 
         fun utcDateOf(timestampMs: Long): String {

@@ -57,6 +57,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
     private var scanJob: Job? = null
+    private var loadJob: Job? = null
 
     init {
         refreshLocalData()
@@ -214,6 +215,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         bleCommands.getStorageMeta(address)
     }
 
+    fun bleFlushAll() = runBleCommand("BLE.flushAll()") { address ->
+        bleCommands.flushAll(address)
+    }
+
     fun bleCompactStorage() = runBleCommand("BLE.compactStorage()") { address ->
         bleCommands.compactStorage(address)
     }
@@ -239,7 +244,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun selectDate(dateYyyyMmDd: String) {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val summary = withContext(Dispatchers.IO) {
                 BiometricsParser.loadDay(store, dateYyyyMmDd)
             }
@@ -250,7 +256,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun shareCsv(namespace: String, dateYyyyMmDd: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val cols = BinaryFileDecoder.schemaForNamespace(namespace) ?: return@launch
             val srcFiles = store.getBinFiles("bio", namespace)
             if (srcFiles.isEmpty()) return@launch
 
@@ -259,7 +264,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             var exportedRows = 0
             exportFile.bufferedWriter().use { writer ->
                 for (src in srcFiles) {
-                    val lines = BinaryFileDecoder.decodeBinToCsvLines(src.readBytes(), cols)
+                    val lines = BinaryFileDecoder.decodeToCsvLines(src.readBytes(), namespace)
                         ?: continue
                     for (raw in lines) {
                         val commaIdx = raw.indexOf(',')
@@ -299,7 +304,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshLocalData() {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val (dates, totalBytes) = withContext(Dispatchers.IO) {
                 store.getAvailableDates("bio") to store.getTotalStoredBytes()
             }

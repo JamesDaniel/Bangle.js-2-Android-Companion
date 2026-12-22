@@ -254,6 +254,13 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
                         ) {
                             Text("Set Time")
                         }
+                        OutlinedButton(
+                            enabled = bleButtonsEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runWithBlePermission { viewModel.bleFlushAll() } },
+                        ) {
+                            Text("Flush All")
+                        }
                     }
 
                     Row(

@@ -1,6 +1,7 @@
 package com.banglejs2.biometrics.ble
 
 import android.content.Context
+import com.banglejs2.biometrics.data.BinaryFileDecoder
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
@@ -213,6 +214,9 @@ class BleCommandRunner(private val context: Context) {
             }
 
             if (payload.isEmpty()) return 0L
+            if (filename.endsWith(".bin") && !BinaryFileDecoder.verifyFramedFile(payload)) {
+                throw TransferMismatchException("CRC32 mismatch")
+            }
             tmpFile.writeBytes(payload)
             return payload.size.toLong()
         } finally {
@@ -258,6 +262,15 @@ class BleCommandRunner(private val context: Context) {
         waitForSingleLine(client, timeoutMs = 15_000L) { line ->
             line.startsWith("BLE:META:")
         }
+    }
+
+    suspend fun flushAll(watchAddress: String): String = withConnection(watchAddress) { client ->
+        client.sendCommand("BLE.flushAll()")
+        val response = waitForSingleLine(client, timeoutMs = 30_000L) { line ->
+            line.startsWith("BLE:FLUSHED:")
+        }
+        val count = response.removePrefix("BLE:FLUSHED:").toIntOrNull() ?: 0
+        "Flushed $count file(s)"
     }
 
     suspend fun compactStorage(watchAddress: String): String = withConnection(watchAddress) { client ->

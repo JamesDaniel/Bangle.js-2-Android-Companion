@@ -2,8 +2,6 @@ package com.banglejs2.biometrics.data
 
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.roundToInt
 
 data class MinuteBucket(
@@ -29,8 +27,6 @@ data class DayBiometricsSummary(
 object BiometricsParser {
 
     private const val STILL_DIFF_THRESHOLD = 0.25f
-    private const val HRM_ROW_BYTES = 8 + 2 * 2
-    private const val ACCEL_ROW_BYTES = 8 + 6 * 2
 
     fun loadDay(store: LocalCsvStore, dateYyyyMmDd: String): DayBiometricsSummary {
         val hrmFiles = store.getBinFiles("bio", "hrm")
@@ -126,17 +122,10 @@ object BiometricsParser {
         dateYyyyMmDd: String,
         onRow: (minute: Int, bpm: Float) -> Unit,
     ) {
-        val raw = BinaryFileDecoder.unescape(file.readBytes())
-        val rowCount = raw.size / HRM_ROW_BYTES
-        if (rowCount == 0) return
-
-        val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
-        repeat(rowCount) {
-            val tsMs = buf.long
-            val bpm = buf.short.toInt()
-            buf.short // confidence
-            val minute = parseMinuteOfDayForDate(tsMs, dateYyyyMmDd) ?: return@repeat
-            if (bpm > 0) onRow(minute, bpm.toFloat())
+        BinaryFileDecoder.forEachRow(file.readBytes(), "hrm") { tsMs, values ->
+            val minute = parseMinuteOfDayForDate(tsMs, dateYyyyMmDd) ?: return@forEachRow
+            val bpm = values[0].toFloat()
+            if (bpm > 0f) onRow(minute, bpm)
         }
     }
 
@@ -145,21 +134,10 @@ object BiometricsParser {
         dateYyyyMmDd: String,
         onRow: (minute: Int, totalDiff: Float) -> Unit,
     ) {
-        val raw = BinaryFileDecoder.unescape(file.readBytes())
-        val rowCount = raw.size / ACCEL_ROW_BYTES
-        if (rowCount == 0) return
-
-        val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
-        repeat(rowCount) {
-            val tsMs = buf.long
-            buf.short // meanX
-            buf.short // meanY
-            buf.short // meanZ
-            val dx = buf.short / 1000f
-            val dy = buf.short / 1000f
-            val dz = buf.short / 1000f
-            val minute = parseMinuteOfDayForDate(tsMs, dateYyyyMmDd) ?: return@repeat
-            onRow(minute, dx + dy + dz)
+        BinaryFileDecoder.forEachRow(file.readBytes(), "accel") { tsMs, values ->
+            val minute = parseMinuteOfDayForDate(tsMs, dateYyyyMmDd) ?: return@forEachRow
+            val totalDiff = (values[3] + values[4] + values[5]).toFloat()
+            onRow(minute, totalDiff)
         }
     }
 
