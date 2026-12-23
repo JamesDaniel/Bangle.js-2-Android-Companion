@@ -69,6 +69,7 @@ class BleCommandRunner(private val context: Context) {
         client.sendCommand("BLE.listSyncableFiles()")
         val files = mutableListOf<String>()
         var started = false
+        var expectedCount: Int? = null
         val completed = withTimeoutOrNull(30_000L) {
             for (raw in client.incomingLines) {
                 val line = raw.trimStart('>', ' ').trim()
@@ -77,6 +78,8 @@ class BleCommandRunner(private val context: Context) {
                     throw IllegalStateException(line)
                 }
                 if (line.startsWith("BLE:FILES:BEGIN:")) {
+                    expectedCount = line.removePrefix("BLE:FILES:BEGIN:").toIntOrNull()
+                        ?: throw IllegalStateException("Invalid BLE:FILES:BEGIN count: $line")
                     started = true
                     continue
                 }
@@ -90,7 +93,15 @@ class BleCommandRunner(private val context: Context) {
             false
         } ?: throw IllegalStateException("Timed out waiting for BLE:FILES:END")
         if (!completed) throw IllegalStateException("Watch disconnected before BLE:FILES:END")
-        files.distinct().sorted()
+        val result = files.distinct().sorted()
+        val expected = expectedCount
+            ?: throw IllegalStateException("Missing BLE:FILES:BEGIN header")
+        if (result.size != expected) {
+            throw IllegalStateException(
+                "File list count mismatch: expected $expected, received ${result.size}",
+            )
+        }
+        result
     }
 
     suspend fun downloadFiles(
