@@ -302,10 +302,24 @@ class BleCommandRunner(private val context: Context) {
             val offList = sensorEntries.filter { !it.second }.map { it.first }
             val batteryText = if (battery >= 0) "$battery%" else "unknown"
             val chargeText = if (charging) "Charging" else "Not charging"
+            val bio = json.optJSONObject("bio")
             buildString {
                 append("Battery: $batteryText ($chargeText)\n")
                 append("Sensors ON: ${if (onList.isEmpty()) "None" else onList.joinToString(", ")}\n")
                 append("Sensors OFF: ${if (offList.isEmpty()) "None" else offList.joinToString(", ")}")
+                if (bio != null) {
+                    val hrmActive = bio.optBoolean("hrm", false)
+                    val accelActive = bio.optBoolean("accel", false)
+                    val worn = bio.optBoolean("worn", false)
+                    val accelRecording = bio.optBoolean("accelRecording", false)
+                    val hrmState = if (hrmActive) "Running" else "Stopped"
+                    val accelState = when {
+                        accelRecording -> "Recording"
+                        accelActive && !worn -> "Paused (not worn)"
+                        else -> "Stopped"
+                    }
+                    append("\nBio: HRM $hrmState · Accel $accelState")
+                }
             }
         } catch (_: Exception) {
             "BLE:SYSINFO:$jsonStr"
