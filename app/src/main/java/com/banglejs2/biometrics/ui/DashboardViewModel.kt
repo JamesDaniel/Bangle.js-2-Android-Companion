@@ -15,6 +15,7 @@ import com.banglejs2.biometrics.data.BinaryFileDecoder
 import com.banglejs2.biometrics.data.BiometricsParser
 import com.banglejs2.biometrics.data.DayBiometricsSummary
 import com.banglejs2.biometrics.storage.LocalCsvStore
+import com.banglejs2.biometrics.storage.PhoneStorageSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,8 @@ data class DashboardUiState(
     val bleCommandStatus: String? = null,
     val bleCommandError: String? = null,
     val syncableFiles: List<String> = emptyList(),
+    val isLoadingPhoneFiles: Boolean = false,
+    val phoneStorageSummary: PhoneStorageSummary? = null,
 )
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -217,6 +220,19 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun bleGetSystemInfo() = runBleCommand("BLE.getSystemInfo()") { address ->
         bleCommands.getSystemInfo(address)
+    }
+
+    fun loadPhoneStorageSummary() {
+        _uiState.update { it.copy(isLoadingPhoneFiles = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val summary = store.getPhoneStorageSummary()
+            _uiState.update {
+                it.copy(
+                    isLoadingPhoneFiles = false,
+                    phoneStorageSummary = summary,
+                )
+            }
+        }
     }
 
     fun bleFlushAll() = runBleCommand("BLE.flushAll()") { address ->

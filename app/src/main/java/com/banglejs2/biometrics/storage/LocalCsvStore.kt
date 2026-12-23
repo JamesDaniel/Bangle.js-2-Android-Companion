@@ -7,6 +7,19 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 
+data class StoredFileInfo(
+    val name: String,
+    val sizeBytes: Long,
+    val minDate: String?,
+    val maxDate: String?,
+)
+
+data class PhoneStorageSummary(
+    val files: List<StoredFileInfo>,
+    val totalBytes: Long,
+    val datesCovered: List<String>,
+)
+
 class LocalCsvStore(context: Context) {
 
     private val rootDir: File = File(context.filesDir, "0db").apply { mkdirs() }
@@ -80,6 +93,55 @@ class LocalCsvStore(context: Context) {
         return (rootDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.name.endsWith(".bin") }
             .sumOf { it.length() }
+    }
+
+    /**
+     * Inspects all synced files stored on the phone under `0db/`, returning per-file sizes
+     * and covered UTC dates along with total storage usage and overall date coverage.
+     */
+    fun getPhoneStorageSummary(): PhoneStorageSummary {
+        val allDates = HashSet<String>()
+        val fileInfos = ArrayList<StoredFileInfo>()
+        var totalBytes = 0L
+
+        val diskFiles = (rootDir.listFiles() ?: emptyArray())
+            .filter { it.isFile && !it.name.endsWith(".tmp") }
+            .sortedBy { it.name }
+
+        for (file in diskFiles) {
+            val size = file.length()
+            totalBytes += size
+            var minDate: String? = null
+            var maxDate: String? = null
+
+            val match = BIN_FILE_REGEX.matchEntire(file.name)
+            if (match != null) {
+                val namespace = match.groupValues[3]
+                BinaryFileDecoder.forEachRow(file.readBytes(), namespace) { tsMs, _ ->
+                    if (tsMs >= 0L) {
+                        val d = utcDateOf(tsMs)
+                        allDates.add(d)
+                        if (minDate == null || d < minDate!!) minDate = d
+                        if (maxDate == null || d > maxDate!!) maxDate = d
+                    }
+                }
+            }
+
+            fileInfos.add(
+                StoredFileInfo(
+                    name = file.name,
+                    sizeBytes = size,
+                    minDate = minDate,
+                    maxDate = maxDate,
+                ),
+            )
+        }
+
+        return PhoneStorageSummary(
+            files = fileInfos,
+            totalBytes = totalBytes,
+            datesCovered = allDates.sorted(),
+        )
     }
 
     companion object {

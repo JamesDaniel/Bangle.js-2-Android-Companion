@@ -66,6 +66,7 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     var showPicker by remember { mutableStateOf(false) }
+    var showPhoneFiles by remember { mutableStateOf(false) }
 
     val requiredPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -274,6 +275,15 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
                         ) {
                             Text("System Info")
                         }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                showPhoneFiles = true
+                                viewModel.loadPhoneStorageSummary()
+                            },
+                        ) {
+                            Text("Phone Files")
+                        }
                     }
 
                     Row(
@@ -480,6 +490,72 @@ fun DashboardScreen(viewModel: DashboardViewModel) {
             },
         )
     }
+
+    if (showPhoneFiles) {
+        val summary = state.phoneStorageSummary
+        AlertDialog(
+            onDismissRequest = { showPhoneFiles = false },
+            title = { Text("Phone Storage Files") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (state.isLoadingPhoneFiles) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text("Scanning phone storage...", style = MaterialTheme.typography.bodySmall)
+                    } else if (summary == null || summary.files.isEmpty()) {
+                        Text("No synced files stored on this phone.")
+                    } else {
+                        val datesText = when {
+                            summary.datesCovered.isEmpty() -> "None"
+                            summary.datesCovered.size == 1 -> formatDateLabel(summary.datesCovered.first())
+                            else -> "${formatDateLabel(summary.datesCovered.first())} to ${formatDateLabel(summary.datesCovered.last())} (${summary.datesCovered.size} days)"
+                        }
+                        Text(
+                            text = "Files: ${summary.files.size} · Space used: ${formatBytes(summary.totalBytes)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Dates covered: $datesText",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        LazyColumn(modifier = Modifier.height(260.dp)) {
+                            items(summary.files, key = { it.name }) { file ->
+                                val fileDates = when {
+                                    file.minDate == null -> "No date data"
+                                    file.minDate == file.maxDate -> formatDateLabel(file.minDate)
+                                    else -> "${formatDateLabel(file.minDate)} → ${formatDateLabel(file.maxDate!!)}"
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = file.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "${formatBytes(file.sizeBytes)} · $fileDates",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPhoneFiles = false }) { Text("Close") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -616,4 +692,10 @@ private fun BiometricsChartCard(
 private fun formatDateLabel(yyyymmdd: String): String {
     if (yyyymmdd.length != 8) return yyyymmdd
     return "${yyyymmdd.substring(0, 4)}-${yyyymmdd.substring(4, 6)}-${yyyymmdd.substring(6, 8)}"
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
+    else -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
 }
