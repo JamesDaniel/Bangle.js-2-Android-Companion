@@ -215,6 +215,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         bleCommands.getStorageMeta(address)
     }
 
+    fun bleGetSystemInfo() = runBleCommand("BLE.getSystemInfo()") { address ->
+        bleCommands.getSystemInfo(address)
+    }
+
     fun bleFlushAll() = runBleCommand("BLE.flushAll()") { address ->
         bleCommands.flushAll(address)
     }

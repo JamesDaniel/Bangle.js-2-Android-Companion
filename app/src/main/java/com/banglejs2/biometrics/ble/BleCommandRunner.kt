@@ -4,6 +4,7 @@ import android.content.Context
 import com.banglejs2.biometrics.data.BinaryFileDecoder
 import com.banglejs2.biometrics.storage.LocalCsvStore
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -272,6 +273,42 @@ class BleCommandRunner(private val context: Context) {
         client.sendCommand("BLE.getStorageMeta()")
         waitForSingleLine(client, timeoutMs = 15_000L) { line ->
             line.startsWith("BLE:META:")
+        }
+    }
+
+    suspend fun getSystemInfo(watchAddress: String): String = withConnection(watchAddress) { client ->
+        client.sendCommand("BLE.getSystemInfo()")
+        val response = waitForSingleLine(client, timeoutMs = 15_000L) { line ->
+            line.startsWith("BLE:SYSINFO:")
+        }
+        formatSystemInfo(response.removePrefix("BLE:SYSINFO:"))
+    }
+
+    private fun formatSystemInfo(jsonStr: String): String {
+        return try {
+            val json = JSONObject(jsonStr)
+            val battery = json.optInt("battery", -1)
+            val charging = json.optBoolean("charging", false)
+            val sensors = json.optJSONObject("sensors")
+            val sensorEntries = listOf(
+                "HRM" to (sensors?.optBoolean("hrm", false) ?: false),
+                "GPS" to (sensors?.optBoolean("gps", false) ?: false),
+                "Compass" to (sensors?.optBoolean("compass", false) ?: false),
+                "Barometer" to (sensors?.optBoolean("barometer", false) ?: false),
+                "LCD" to (sensors?.optBoolean("lcd", false) ?: false),
+                "Backlight" to (sensors?.optBoolean("backlight", false) ?: false),
+            )
+            val onList = sensorEntries.filter { it.second }.map { it.first }
+            val offList = sensorEntries.filter { !it.second }.map { it.first }
+            val batteryText = if (battery >= 0) "$battery%" else "unknown"
+            val chargeText = if (charging) "Charging" else "Not charging"
+            buildString {
+                append("Battery: $batteryText ($chargeText)\n")
+                append("Sensors ON: ${if (onList.isEmpty()) "None" else onList.joinToString(", ")}\n")
+                append("Sensors OFF: ${if (offList.isEmpty()) "None" else offList.joinToString(", ")}")
+            }
+        } catch (_: Exception) {
+            "BLE:SYSINFO:$jsonStr"
         }
     }
 
